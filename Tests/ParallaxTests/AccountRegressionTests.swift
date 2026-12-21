@@ -222,6 +222,8 @@ final class AccountCleanupTests: XCTestCase {
         let now = Date(timeIntervalSince1970: 1_700_000_000)
         XCTAssertEqual(resetText(now.addingTimeInterval(7200), now: now), "Resets in 2 hours")
         XCTAssertEqual(resetText(now.addingTimeInterval(-7200), now: now), "Reset 2 hours ago")
+        XCTAssertEqual(relativeTime(now.addingTimeInterval(-7200), now: now), "2 hours ago")
+        XCTAssertEqual(relativeTime(now.addingTimeInterval(40), now: now), "now", "Pages update once a minute")
     }
 }
 

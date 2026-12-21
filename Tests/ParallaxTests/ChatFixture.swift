@@ -74,6 +74,12 @@ class ChatFixture: XCTestCase {
         try JSONSerialization.data(withJSONObject: object, options: [.sortedKeys]).write(to: recordURL(space, id: id), options: .atomic)
     }
 
+    /// Deletes the chat in a space the way Claude does: the record goes and a marker holding the time stays.
+    func deleteInClaude(_ space: ClaudeChats.SpaceFolders, at time: Int) throws {
+        try FileManager.default.removeItem(at: recordURL(space))
+        try Data(String(time).utf8).write(to: namespace(space).appendingPathComponent("deleted_" + chatID.dropFirst(6)))
+    }
+
     func native(_ space: ClaudeChats.SpaceFolders, cli: String? = nil) -> URL {
         space.config.appendingPathComponent("projects/-work-project/" + (cli ?? self.cli) + ".jsonl")
     }

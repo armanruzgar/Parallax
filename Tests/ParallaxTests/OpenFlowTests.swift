@@ -597,4 +597,31 @@ final class OpenFlowTests: ChatFixture {
         let saved = root.appendingPathComponent("support/ChatBackups")
         XCTAssertTrue(try FileManager.default.subpathsOfDirectory(atPath: saved.path).contains { (try? Data(contentsOf: saved.appendingPathComponent($0))) == replaced })
     }
+
+    @MainActor
+    func testRestoringADeletedChatOpensClaudeWithIt() async throws {
+        let a = space("A"), b = space("B")
+        for space in [a, b] { try writeNativeChat(in: space, lines: [line("user", "one")], lastActivity: 100) }
+        let model = try model([a, b])
+        var opened: [URL?] = []
+        model.openInstance = { _, _, url in opened.append(url); return .current }
+        try deleteInClaude(a, at: 200)
+        await model.openClaudeSpace(b.spaceID)
+        XCTAssertEqual(model.notice, "Deleted 1 chat to match your other spaces. Deleted chats stay under Backups on the Chats page for 14 days.")
+        XCTAssertTrue(model.chats.isEmpty)
+        model.notice = nil
+        model.running = [:]
+        await model.reloadChatBackups()
+        let backup = try XCTUnwrap(model.chatBackups.first)
+        let transfer = try await model.prepareRestore(backup, in: b.spaceID)
+        XCTAssertEqual(transfer.backup, backup)
+        await model.continueChat(transfer)
+        XCTAssertNil(model.notice)
+        XCTAssertEqual(opened, [nil, ClaudeChats.continueURL(chatID: chatID)])
+        XCTAssertEqual(model.chats.map(\.id), [chatID])
+        model.running = [:]
+        await model.openClaudeSpace(b.spaceID)
+        XCTAssertNil(model.notice)
+        XCTAssertEqual(model.chats.count, 1, "The deletion in A doesn't take it away again")
+    }
 }

@@ -8,19 +8,20 @@ enum Housekeeping {
     /// Deletes backup folders whose name stamp is older than `maxAge`. Folders without a readable stamp are kept.
     @discardableResult
     static func pruneBackups(in backups: URL, now: Date) -> Int64 {
-        let formatter = DateFormatter()
-        formatter.locale = Locale(identifier: "en_US_POSIX")
-        formatter.timeZone = TimeZone(identifier: "UTC")
-        formatter.dateFormat = "yyyy-MM-dd'T'HH-mm-ss'Z'"
         var removed: Int64 = 0
         for folder in (try? FileManager.default.contentsOfDirectory(at: backups, includingPropertiesForKeys: nil)) ?? [] {
-            guard let stamp = formatter.date(from: String(folder.lastPathComponent.prefix(20))),
-                  now.timeIntervalSince(stamp) > maxAge else { continue }
+            guard let stamp = backupDate(folder), now.timeIntervalSince(stamp) > maxAge else { continue }
             let bytes = size(of: folder)
             guard (try? FileManager.default.removeItem(at: folder)) != nil else { continue }
             removed += bytes
         }
         return removed
+    }
+
+    /// The time a backup folder's name starts with, such as `2026-09-12T10-00-00Z`. File names can't hold colons.
+    static func backupDate(_ folder: URL) -> Date? {
+        let name = folder.lastPathComponent
+        return try? Date(String(name.prefix(10)) + name.dropFirst(10).prefix(10).replacingOccurrences(of: "-", with: ":"), strategy: .iso8601)
     }
 
     /// A VM image is about 11 GB per space and Claude fetches it again (1.2 GB) on demand, so it goes sooner.

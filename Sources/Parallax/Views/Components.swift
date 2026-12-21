@@ -18,14 +18,15 @@ private let relativeFormatter: RelativeDateTimeFormatter = {
     return formatter
 }()
 
+/// How long ago something happened. Pages update once a minute, so their time can be a little behind it.
 @MainActor
 func relativeTime(_ date: Date, now: Date) -> String {
-    relativeFormatter.localizedString(for: date, relativeTo: now)
+    relativeFormatter.localizedString(for: min(date, now), relativeTo: now)
 }
 
 @MainActor
 func resetText(_ date: Date, now: Date) -> String {
-    "\(date <= now ? "Reset" : "Resets") \(relativeTime(date, now: now))"
+    "\(date <= now ? "Reset" : "Resets") \(relativeFormatter.localizedString(for: date, relativeTo: now))"
 }
 
 struct UsageBar: View {

@@ -2,12 +2,6 @@ import XCTest
 @testable import Parallax
 
 final class DeletionTests: ChatFixture {
-    /// Deletes the chat in a space the way Claude does: the record goes and a marker holding the time stays.
-    private func deleteInClaude(_ space: ClaudeChats.SpaceFolders, at time: Int) throws {
-        try FileManager.default.removeItem(at: recordURL(space))
-        try Data(String(time).utf8).write(to: namespace(space).appendingPathComponent("deleted_" + chatID.dropFirst(6)))
-    }
-
     func testDeletionCarriesOverWithBackupAndKeepsMessages() throws {
         let a = space("A"), b = space("B")
         try writeNativeChat(in: a, lines: [line("user", "one")], lastActivity: 100)
@@ -21,7 +15,7 @@ final class DeletionTests: ChatFixture {
         XCTAssertFalse(FileManager.default.fileExists(atPath: try recordURL(b).path))
         let marker = try namespace(b).appendingPathComponent("deleted_" + chatID.dropFirst(6))
         XCTAssertEqual(try String(contentsOf: marker, encoding: .utf8), "200")
-        XCTAssertEqual(try savedFiles().map(\.lastPathComponent), [chatID + ".json"])
+        XCTAssertEqual(Set(try savedFiles().map(\.lastPathComponent)), [chatID + ".json", cli + ".jsonl"])
         XCTAssertTrue(FileManager.default.fileExists(atPath: native(b).path), "Messages stay on disk")
         XCTAssertTrue(ClaudeChats.scan([a, b]).isEmpty)
         XCTAssertEqual(try pending(b, [a, b]).chats, 0)

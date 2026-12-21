@@ -58,6 +58,7 @@ final class AppModel {
     var busyAccounts: Set<UUID> = []
     var signingIn: Set<UUID> = []
     var chats: [Chat] = []
+    var chatBackups: [ChatBackup] = []
     var loadingChats = false
     var syncingClaudeChats = false
     var waitingForQuit = false
@@ -1045,12 +1046,23 @@ final class AppModel {
 
     /// `version` is the one the user chose, for a chat that was continued separately in different spaces.
     func prepareContinue(_ chat: Chat, in spaceID: UUID, version: ChatCopy? = nil) async throws -> ChatTransfer {
-        let folders = claudeSpaces.map { ClaudeChats.folders(for: $0.space) }
+        let folders = claudeSpaces.map { ClaudeChats.folders(for: $0.space) }, now = now()
         guard let target = folders.first(where: { $0.spaceID == spaceID }) else { throw ChatError.transcriptMissing }
         return try await Task.detached {
             try ClaudeChats.prepare(chat: chat, target: target, spaces: folders, targetNamespace: ClaudeChats.primaryNamespace(in: target),
-                                    choosing: true, keeping: version)
+                                    for: .continueHere, keeping: version, now: now)
         }.value
+    }
+
+    func reloadChatBackups() async {
+        let folders = claudeSpaces.map { ClaudeChats.folders(for: $0.space) }, backups = backupsURL
+        chatBackups = await Task.detached { ClaudeChats.backedUpChats(in: backups, spaces: folders) }.value
+    }
+
+    func prepareRestore(_ backup: ChatBackup, in spaceID: UUID) async throws -> ChatTransfer {
+        let folders = claudeSpaces.map { ClaudeChats.folders(for: $0.space) }, now = now()
+        guard let target = folders.first(where: { $0.spaceID == spaceID }) else { throw ChatError.transcriptMissing }
+        return try await Task.detached { try ClaudeChats.prepareRestore(backup, target: target, spaces: folders, now: now) }.value
     }
 
     func instancesBlocking(_ transfer: ChatTransfer) -> [ClaudeBlocker] {

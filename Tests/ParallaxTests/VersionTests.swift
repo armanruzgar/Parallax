@@ -8,7 +8,7 @@ final class VersionTests: ChatFixture {
     /// What Continue Here in `target` offers, with the version of the space `kept` chosen.
     private func choose(_ kept: Folders? = nil, in target: Folders, _ spaces: [Folders]) throws -> ChatTransfer {
         let chat = try XCTUnwrap(ClaudeChats.scan(spaces).first { $0.id == chatID })
-        return try ClaudeChats.prepare(chat: chat, target: target, spaces: spaces, choosing: true,
+        return try ClaudeChats.prepare(chat: chat, target: target, spaces: spaces, for: .continueHere,
                                        keeping: kept.flatMap { kept in chat.copies.first { $0.spaceID == kept.spaceID } })
     }
 
@@ -129,7 +129,7 @@ final class VersionTests: ChatFixture {
         let kept = try XCTUnwrap(ClaudeChats.scan([a]).first?.copies.first)
         try FileManager.default.removeItem(at: recordURL(a))
         let chat = try XCTUnwrap(ClaudeChats.scan([a, b]).first)
-        XCTAssertThrowsError(try ClaudeChats.prepare(chat: chat, target: b, spaces: [a, b], choosing: true, keeping: kept)) {
+        XCTAssertThrowsError(try ClaudeChats.prepare(chat: chat, target: b, spaces: [a, b], for: .continueHere, keeping: kept)) {
             guard case ChatError.versionGone = $0 else { return XCTFail("\($0)") }
         }
         // The same when its messages can't be read any more. The other version must not replace it unasked.

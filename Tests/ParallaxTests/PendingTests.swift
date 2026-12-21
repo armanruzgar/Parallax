@@ -109,7 +109,7 @@ final class PendingTests: ChatFixture {
         try Data("200000".utf8).write(to: namespace(a).appendingPathComponent("deleted_one"))
         try editRecord(a, id: "local_two") { $0["isArchived"] = true; $0["archiveSetAtMs"] = 200_000 }
         let result = ClaudeChats.syncAll(to: b, spaces: [a, b], backups: backups)
-        XCTAssertEqual(result.summary, "Deleted 1 chat and archived 1 chat to match your other spaces. Backups are in Parallax/ChatBackups.")
+        XCTAssertEqual(result.summary, "Deleted 1 chat and archived 1 chat to match your other spaces. Deleted chats stay under Backups on the Chats page for 14 days.")
         XCTAssertEqual(result.overview, "1 chat deleted, 1 archived")
         XCTAssertNil(ClaudeChats.syncAll(to: b, spaces: [a, b], backups: backups).summary)
     }
@@ -122,10 +122,10 @@ final class PendingTests: ChatFixture {
         result.grouped = 1
         XCTAssertEqual(result.overview, "3 chats carried over, 1 added to a group"); XCTAssertNil(result.summary)
         result.archived = 2
-        XCTAssertEqual(result.summary, "Carried over 3 chats. Archived 2 chats to match your other spaces. Backups are in Parallax/ChatBackups.")
+        XCTAssertEqual(result.summary, "Carried over 3 chats. Archived 2 chats to match your other spaces.")
         result.deleted = 1; result.grouped = 2; result.issues = ["Old chat: problem."]
         XCTAssertEqual(result.overview, "3 chats carried over, 1 deleted, 2 archived, 2 added to groups, 1 issue")
-        XCTAssertEqual(result.summary, "Carried over 3 chats. Deleted 1 chat and archived 2 chats to match your other spaces. Backups are in Parallax/ChatBackups.\n\nOld chat: problem.")
+        XCTAssertEqual(result.summary, "Carried over 3 chats. Deleted 1 chat and archived 2 chats to match your other spaces. Deleted chats stay under Backups on the Chats page for 14 days.\n\nOld chat: problem.")
         XCTAssertEqual(ClaudeChats.SyncResult(issues: ["Old chat: problem."]).summary, "Old chat: problem.")
         XCTAssertEqual(ClaudeChats.SyncResult(issues: ["one", "two"]).overview, "2 issues")
     }

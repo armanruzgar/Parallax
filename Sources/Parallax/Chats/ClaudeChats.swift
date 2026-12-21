@@ -189,6 +189,9 @@ struct ChatVersion: Identifiable, Equatable, Sendable {
 
 /// What continuing a chat in a space will do.
 struct ChatTransfer: Sendable {
+    /// Only what the user asks for can bring a chat back to a space it was deleted in.
+    enum Purpose: Sendable { case carryOver, continueHere, restore }
+
     enum Kind: Equatable, Sendable {
         /// The space already has the latest messages.
         case upToDate
@@ -229,8 +232,12 @@ struct ChatTransfer: Sendable {
     /// What Claude keeps about the earlier sessions, as JSON.
     var history: Data?
     var files: [ChatFile] = []
+    var purpose = Purpose.carryOver
     /// What the user can choose from. Empty unless the chat was continued separately and this is for Continue Here.
     var versions: [ChatVersion] = []
+    /// The saved chat this brings back, and the space's own record from before the chat was deleted there.
+    var backup: ChatBackup?
+    var ownRecord: Data?
 
     var version: ChatVersion? { versions.first { $0.copies.contains { $0.isSameCopy(as: source) } } }
 
@@ -255,18 +262,20 @@ enum ChatError: LocalizedError {
     case conflictingTranscripts
     case continuedSeparately(String)
     case versionGone
+    case chatGone
 
     var errorDescription: String? {
         switch self {
         case .noChatFolder(let space): "Open Claude Code once in \(space) so Claude creates its chat folder, then try again."
         case .transcriptMissing: "This chat's messages couldn't be found."
         case .unsupported: "This chat's file format isn't supported."
-        case .removedInTarget: "This chat was deleted or archived in that account. Restore it in Claude there, or continue it in another account."
+        case .removedInTarget: "This chat is archived in that account. Unarchive it in Claude there first, or choose another account."
         case .clearedInTarget: "This chat was cleared in that account and has no new messages yet. Send one in it there first, or continue it in another account."
         case .conflictingTranscripts: "This chat has two different message files in one Claude space, so Parallax left it alone."
         case .unreadableTarget: "The destination has an unreadable or unsupported chat record, so it was left untouched."
         case .continuedSeparately(let space): "This chat was continued separately in another account, so \(space)'s copy was left unchanged. Use Continue Here on the Chats page to choose which version to keep."
         case .versionGone: "The version you chose is no longer there. Choose Continue Here again to see the ones that are."
+        case .chatGone: "This chat is no longer in any Claude space. It may have been deleted or archived in Claude."
         }
     }
 }
@@ -329,9 +338,8 @@ enum ClaudeChats {
                 .compactMap { $0 }.joined(separator: " and ")
             guard !unshown.isEmpty || !removals.isEmpty else { return nil }
             var counts = transferred > 0 ? ["Carried over \(countText(transferred, "chat"))."] : []
-            if !removals.isEmpty {
-                counts.append(removals.prefix(1).uppercased() + removals.dropFirst() + " to match your other spaces. Backups are in Parallax/ChatBackups.")
-            }
+            if !removals.isEmpty { counts.append(removals.prefix(1).uppercased() + removals.dropFirst() + " to match your other spaces.") }
+            if deleted > 0 { counts.append("Deleted chats stay under Backups on the Chats page for 14 days.") }
             var parts = (counts.isEmpty ? [] : [counts.joined(separator: " ")]) + unshown.prefix(5)
             if unshown.count > 5 { parts.append("…and \(unshown.count - 5) more. See Last carry-over on the Claude page.") }
             return parts.joined(separator: "\n\n")
@@ -801,7 +809,7 @@ enum ClaudeChats {
         for (chat, marker) in removals {
             for copy in chat.copies where copy.spaceID == target.spaceID {
                 do {
-                    try delete(copy, marker: marker, backups: backups)
+                    try delete(copy, in: target, marker: marker, backups: backups)
                     result.deleted += 1
                 } catch { result.issues.append(issue(error, chat: chat)) }
             }
@@ -1038,16 +1046,20 @@ enum ClaudeChats {
         }
     }
 
-    /// Deletes a copy the way Claude does, after saving its record in the backups. The caller must quit its Claude first.
-    static func delete(_ copy: ChatCopy, marker source: URL, backups: URL, now: Date = Date()) throws {
+    /// Deletes a copy the way Claude does, after saving it in the backups. The caller must quit its Claude first.
+    static func delete(_ copy: ChatCopy, in space: SpaceFolders, marker source: URL, backups: URL, now: Date = Date()) throws {
         guard !isDefaultFolder(copy.namespace) else {
             throw LaunchError.invalidSetting("Chat carry-over can't write to Claude's default folders.")
         }
         let record = copy.namespace.appendingPathComponent(copy.sessionID + ".json")
         let marker = copy.namespace.appendingPathComponent("deleted_" + copy.sessionID.dropFirst("local_".count))
         guard fileType(record) == S_IFREG else { return }
-        let folder = try backupFolder(in: backups, chatID: copy.sessionID, now: now)
+        let folder = try backupFolder(in: backups, named: ChatBackup.name(copy.sessionID, .deleted, in: copy.spaceID), now: now)
         try FileManager.default.copyItem(at: record, to: folder.appendingPathComponent(record.lastPathComponent))
+        // The messages stay where they are, but Claude may clean up those of a deleted chat at any time.
+        if let messages = try? transcriptURL(for: copy, in: space) {
+            try FileManager.default.copyItem(at: messages.resolvingSymlinksInPath(), to: folder.appendingPathComponent(copy.cliSessionID + ".jsonl"))
+        }
         if fileType(marker) == nil { try FileManager.default.copyItem(at: source, to: marker) }
         try FileManager.default.removeItem(at: record)
     }
@@ -1085,7 +1097,7 @@ enum ClaudeChats {
         guard fileType(record) == S_IFREG else { return }
         let data = try Data(contentsOf: record)
         guard var object = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { throw ChatError.unreadableTarget }
-        let folder = try backupFolder(in: backups, chatID: copy.sessionID, now: now)
+        let folder = try backupFolder(in: backups, named: ChatBackup.name(copy.sessionID, .archived, in: copy.spaceID), now: now)
         try data.write(to: folder.appendingPathComponent(record.lastPathComponent))
         object["isArchived"] = true
         object["archiveSetAtMs"] = at
@@ -1093,10 +1105,10 @@ enum ClaudeChats {
         try writeAtomically(JSONSerialization.data(withJSONObject: object, options: [.sortedKeys, .withoutEscapingSlashes]), to: record)
     }
 
-    private static func backupFolder(in backups: URL, chatID: String, now: Date) throws -> URL {
+    private static func backupFolder(in backups: URL, named name: String, now: Date) throws -> URL {
         let stamp = ISO8601DateFormatter().string(from: now).replacingOccurrences(of: ":", with: "-")
         let unique = UUID().uuidString.prefix(8).lowercased()
-        let folder = backups.appendingPathComponent("\(stamp)-\(chatID)-\(unique)", isDirectory: true)
+        let folder = backups.appendingPathComponent("\(stamp)-\(name)-\(unique)", isDirectory: true)
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
         return folder
     }
@@ -1110,11 +1122,11 @@ enum ClaudeChats {
     /// A copy with its messages, ready to compare.
     private struct ReadCopy { var copy: ChatCopy; var transcript: Data; var url: URL? }
 
-    /// Works out what carrying `chat` into `target` would write, without changing anything. `choosing` also lists the
-    /// versions of a chat that was continued separately, and `keeping` is a copy of the one the user chose.
+    /// Works out what carrying `chat` into `target` would write, without changing anything. For Continue Here it also lists
+    /// the versions of a chat that was continued separately. `keeping` is a copy of the version the user chose.
     static func prepare(chat: Chat, target: SpaceFolders, spaces: [SpaceFolders], targetNamespace: URL? = nil,
-                        projectFolders: [UUID: [URL]] = [:], choosing: Bool = false, keeping: ChatCopy? = nil,
-                        read: (URL) throws -> Data = { try Data(contentsOf: $0) }) throws -> ChatTransfer {
+                        projectFolders: [UUID: [URL]] = [:], for purpose: ChatTransfer.Purpose = .carryOver, keeping: ChatCopy? = nil,
+                        now: Date = Date(), read: (URL) throws -> Data = { try Data(contentsOf: $0) }) throws -> ChatTransfer {
         func isDestination(_ copy: ChatCopy) -> Bool {
             copy.spaceID == target.spaceID && (targetNamespace == nil || copy.namespace == targetNamespace)
         }
@@ -1126,7 +1138,7 @@ enum ClaudeChats {
         /// What was deleted, archived or cleared in the destination isn't undone there.
         func checkRemoved(in namespace: URL) throws {
             let tombstone = namespace.appendingPathComponent("deleted_" + chat.id.dropFirst("local_".count))
-            if FileManager.default.fileExists(atPath: tombstone.path) { throw ChatError.removedInTarget }
+            if purpose == .carryOver, FileManager.default.fileExists(atPath: tombstone.path) { throw ChatError.removedInTarget }
             guard let object = jsonFile(namespace.appendingPathComponent(chat.id + ".json")) else { return }
             if isArchived(object) { throw ChatError.removedInTarget }
             // Claude gives a cleared chat its next session with the first message.
@@ -1206,11 +1218,11 @@ enum ClaudeChats {
                 if copy == existing { existingTranscript = found }
                 let item = ReadCopy(copy: copy, transcript: try found.data.get(), url: found.url)
                 newest = newest.map { better($0, item) } ?? item
-                if choosing || keeping != nil { readable.append(item) }
+                if purpose != .carryOver { readable.append(item) }
             } catch {
                 if copy == existing { existingError = error }
-                // A damaged target can be repaired; never silently downgrade the newest source.
-                if !isDestination(copy) && copy.lastActivityAt == copies[0].lastActivityAt { throw error }
+                // A damaged target can be repaired; never silently downgrade the newest source, or the one the user chose.
+                if keeping.map({ copy.isSameCopy(as: $0) }) ?? (!isDestination(copy) && copy.lastActivityAt == copies[0].lastActivityAt) { throw error }
                 unreadable = error
             }
         }
@@ -1240,14 +1252,19 @@ enum ClaudeChats {
             targetNamespace: namespace, transcript: sourceTranscript, lastFocusedAt: chat.lastFocusedAt,
             targetConfig: target.config, approvals: approvals
         )
+        transfer.purpose = purpose
         transfer.sourceRecord = sourceRecord
         transfer.titleCopy = chat.chosenTitle(source: source, destination: existing)
         transfer.marks = Array(Set(copies.flatMap(\.marks))).sorted()
         transfer.sourceTranscript = chosen.url
         transfer.cloneSources = [chosen.url].compactMap { $0 } + uses.keys.map(\.url).filter { $0 != chosen.url }.sorted { $0.path < $1.path }
         // From now on, a version the user chose is the most recent one.
-        transfer.lastActivityAt = copies[0].lastActivityAt + (source.isSameCopy(as: newest.copy) ? 0 : 1)
-        if choosing { transfer.versions = versions(among: readable, hasOwnMessages: hasOwnMessages) }
+        transfer.lastActivityAt = copies[0].lastActivityAt + (sourceTranscript == newest.transcript ? 0 : 1)
+        // An earlier deletion or archive in another space doesn't take away what the user asks for now.
+        if purpose != .carryOver, !deletedElsewhere([chat], spaces: spaces).isEmpty || !archivedElsewhere([chat], spaces: spaces).isEmpty {
+            transfer.lastActivityAt = max(transfer.lastActivityAt, (now.timeIntervalSince1970 * 1000).rounded())
+        }
+        if purpose == .continueHere { transfer.versions = versions(among: readable, hasOwnMessages: hasOwnMessages) }
         transfer.sidebarOrderAt = chat.sidebarOrderAt
         transfer.lineage = existing.flatMap { $0.lineage.present ? $0.lineage : nil }
             ?? (copies.filter { !$0.imported } + copies).first { $0.lineage.json != nil }?.lineage ?? ChatLineage()
@@ -1257,8 +1274,10 @@ enum ClaudeChats {
             transfer.earlierSessions = earlier
             guard transfer.approvals.trusted,
                   let transcript = try? targetTranscriptURL(transfer, cwd: cwd, cliSessionID: source.cliSessionID) else { return }
-            let origins = sameSession.filter { !isDestination($0) }.compactMap { copy in
-                spaces.first { $0.spaceID == copy.spaceID }.map { (config: $0.config, folders: folders[copy.spaceID] ?? []) }
+            // No space may have the record of a deleted chat any more, but any of them can still have its files.
+            let holders = purpose == .restore ? spaces.map(\.spaceID).filter { $0 != target.spaceID } : sameSession.filter { !isDestination($0) }.map(\.spaceID)
+            let origins = holders.compactMap { id in
+                spaces.first { $0.spaceID == id }.map { (config: $0.config, folders: folders[id] ?? []) }
             }
             transfer.files = sessionFiles(current: source.cliSessionID, earlier: earlier, from: origins, to: target.config,
                                           folders: folders[target.spaceID] ?? [], transcript: transcript)
@@ -1589,6 +1608,8 @@ enum ClaudeChats {
                   copy.sessionID == transfer.chatID, copy.cwd == transfer.targetCwd else { throw ChatError.unreadableTarget }
             destination = existing
             own = copy
+        } else if let saved = transfer.ownRecord {
+            destination = try JSONSerialization.jsonObject(with: saved) as? [String: Any]
         }
         var record: [String: Any]
         if transfer.kind == .updateMetadata {
@@ -1616,8 +1637,11 @@ enum ClaudeChats {
             record["titleSetAtMs"] = source.titleSetAtMs
         }
         mergeTimes(destination, into: &record, transfer: transfer)
-        let tombstone = transfer.targetNamespace.appendingPathComponent("deleted_" + transfer.chatID.dropFirst("local_".count))
-        guard !manager.fileExists(atPath: tombstone.path) else { throw ChatError.removedInTarget }
+        // Claude writes one for the chat, and one for each of its sessions.
+        let tombstones = [String(transfer.chatID.dropFirst("local_".count)), source.cliSessionID].map {
+            transfer.targetNamespace.appendingPathComponent("deleted_" + $0)
+        }
+        guard transfer.purpose != .carryOver || !manager.fileExists(atPath: tombstones[0].path) else { throw ChatError.removedInTarget }
         if transfer.kind == .add {
             let recordURL = transfer.targetNamespace.appendingPathComponent(source.sessionID + ".json")
             guard !manager.fileExists(atPath: recordURL.path) else { throw ChatError.removedInTarget }
@@ -1668,7 +1692,8 @@ enum ClaudeChats {
         let files = [transfer.targetRecord, transcriptBytes != nil && !left ? transfer.targetTranscript : nil,
                      transcriptBytes != nil ? transcriptURL : nil].compactMap { $0 }.filter { manager.fileExists(atPath: $0.path) }
         if !files.isEmpty {
-            let folder = try backupFolder(in: backups, chatID: transfer.chatID, now: now)
+            let reason = transfer.kind == .replaceDiverged ? ChatBackup.Reason.replaced : .updated
+            let folder = try backupFolder(in: backups, named: ChatBackup.name(transfer.chatID, reason, in: transfer.targetSpaceID), now: now)
             var saved: Set<URL> = []
             for file in files where saved.insert(file.standardizedFileURL.resolvingSymlinksInPath()).inserted {
                 // Compare against exactly what will be written, including retained native-only lines.
@@ -1688,6 +1713,11 @@ enum ClaudeChats {
             try writeAtomically(transcriptBytes, to: transcriptURL, cloning: transfer.cloneSources)
         }
         transfer.files.forEach(copy)
+        // Claude cleans up old message files, so what the user brings back counts as used now.
+        if transfer.purpose == .restore, let transcriptURL { try? manager.setAttributes([.modificationDate: now], ofItemAtPath: transcriptURL.path) }
+        if transfer.purpose != .carryOver {
+            for tombstone in tombstones where fileType(tombstone) == S_IFREG { try manager.removeItem(at: tombstone) }
+        }
         let data = try JSONSerialization.data(withJSONObject: record, options: [.sortedKeys, .withoutEscapingSlashes])
         try writeAtomically(data, to: transfer.targetNamespace.appendingPathComponent(source.sessionID + ".json"))
     }
@@ -1912,7 +1942,7 @@ enum ClaudeChats {
         preferences["epitaxyPrefs"] = prefs
         object["preferences"] = preferences
         let data = try JSONSerialization.data(withJSONObject: object, options: [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes])
-        let folder = try backupFolder(in: backups, chatID: "sidebar", now: now)
+        let folder = try backupFolder(in: backups, named: "sidebar", now: now)
         try FileManager.default.copyItem(at: url, to: folder.appendingPathComponent(url.lastPathComponent))
         try writeAtomically(data, to: url)
         cache.groups.merge(filed) { _, new in new }
