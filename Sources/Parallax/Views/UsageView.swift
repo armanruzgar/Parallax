@@ -105,7 +105,7 @@ private struct AccountCard: View {
         if let renewal = account.renewal(at: now) {
             let calendar = Calendar.current
             let days = calendar.dateComponents([.day], from: calendar.startOfDay(for: now), to: calendar.startOfDay(for: renewal.date)).day ?? 0
-            let relative = days == 0 ? "today" : days == 1 ? "in 1 day" : "in \(days) days"
+            let relative = days == 0 ? "today" : "in \(countText(days, "day"))"
             let date = formattedDate(renewal.date, now: now)
             let help = !renewal.estimated ? "End of the current paid period, from Codex's sign-in."
                 : account.provider == .claude ? "Estimated from when the subscription started, assuming monthly billing."

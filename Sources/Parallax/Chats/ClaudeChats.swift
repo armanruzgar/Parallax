@@ -163,6 +163,11 @@ struct Chat: Identifiable, Hashable, Sendable {
         return tied.first { $0.isSameCopy(as: source) } ?? tied.first { $0.isSameCopy(as: destination) }
             ?? tied.sorted { $0.namespace.path < $1.namespace.path }.first
     }
+    /// The spaces whose copy has the latest messages. Carrying a chat over gives both copies the same time.
+    var latestSpaces: Set<UUID> {
+        let latest = newest.lastActivityAt
+        return Set(copies.filter { $0.lastActivityAt >= latest }.map(\.spaceID))
+    }
     var title: String { (chosenTitle(source: newest) ?? newest).title ?? "Untitled conversation" }
     var project: String { URL(fileURLWithPath: newest.cwd).lastPathComponent }
     var lastActivity: Date { Date(timeIntervalSince1970: newest.lastActivityAt / 1000) }
@@ -233,6 +238,7 @@ enum ChatError: LocalizedError {
     case clearedInTarget
     case unreadableTarget
     case conflictingTranscripts
+    case continuedSeparately(String)
 
     var errorDescription: String? {
         switch self {
@@ -243,12 +249,13 @@ enum ChatError: LocalizedError {
         case .clearedInTarget: "This chat was cleared in that account and has no new messages yet. Send one in it there first, or continue it in another account."
         case .conflictingTranscripts: "This chat has two different message files in one Claude space, so Parallax left it alone."
         case .unreadableTarget: "The destination has an unreadable or unsupported chat record, so it was left untouched."
+        case .continuedSeparately(let space): "This chat was continued separately in another account, so \(space)'s copy was left unchanged. Use Continue Here on the Chats page to replace it with the most recent copy."
         }
     }
 }
 
-/// Disposable memo of syncs that changed nothing. Deleting it only causes a full re-check.
-struct ChatSyncCache: Codable, Sendable {
+/// What earlier carry-overs found. Deleting it only causes a full re-check and repeats alerts about old problems.
+struct ChatSyncCache: Codable, Equatable, Sendable {
     /// Bump when prepare, apply, or normalization decisions change.
     static let logicVersion = 8
     static let currentVersion: String? = (Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String)
@@ -256,17 +263,28 @@ struct ChatSyncCache: Codable, Sendable {
     var version = ChatSyncCache.currentVersion ?? ""
     var stamps: [String: String] = [:]
     var failed: [String: String] = [:]
+    /// The problems each space's last carry-over found, so each raises an alert only once.
+    var reported: [String: [String]] = [:]
+    /// The sidebar group each chat was last seen in. A chat taken out of it isn't put back.
+    var groups: [String: String] = [:]
 
     static func key(_ target: UUID, _ chatID: String) -> String { target.uuidString + "/" + chatID }
 
     static func load(from url: URL) -> ChatSyncCache {
-        guard let currentVersion, let data = try? Data(contentsOf: url),
-              let cache = try? JSONDecoder().decode(Self.self, from: data), cache.version == currentVersion else { return Self() }
+        guard let data = try? Data(contentsOf: url), var cache = try? JSONDecoder().decode(Self.self, from: data) else { return Self() }
+        // Without a version there's no telling which build checked these chats.
+        if currentVersion == nil { cache.version = "unknown" }
+        cache.dropOldChecks()
         return cache
     }
 
+    /// Another version of Parallax may decide differently, so it checks every chat again.
+    mutating func dropOldChecks() {
+        guard version != Self.currentVersion ?? "" else { return }
+        self = Self(reported: reported, groups: groups)
+    }
+
     func save(to url: URL) {
-        guard Self.currentVersion != nil else { return }
         try? JSONEncoder().encode(self).write(to: url, options: .atomic)
     }
 }
@@ -287,13 +305,43 @@ enum ClaudeChats {
 
         var summary: String? { summary() }
 
+        /// An alert about problems the user hasn't seen, and about chats taken away to match another space.
         func summary(excluding shown: Set<String> = []) -> String? {
             let unshown = issues.filter { !shown.contains($0) }
-            guard !unshown.isEmpty else { return nil }
-            var parts = ["Carried over \(transferred) chat\(transferred == 1 ? "" : "s")."] + Array(unshown.prefix(5))
+            let removals = [deleted > 0 ? "deleted \(countText(deleted, "chat"))" : nil, archived > 0 ? "archived \(countText(archived, "chat"))" : nil]
+                .compactMap { $0 }.joined(separator: " and ")
+            guard !unshown.isEmpty || !removals.isEmpty else { return nil }
+            var counts = transferred > 0 ? ["Carried over \(countText(transferred, "chat"))."] : []
+            if !removals.isEmpty {
+                counts.append(removals.prefix(1).uppercased() + removals.dropFirst() + " to match your other spaces. Backups are in Parallax/ChatBackups.")
+            }
+            var parts = (counts.isEmpty ? [] : [counts.joined(separator: " ")]) + unshown.prefix(5)
             if unshown.count > 5 { parts.append("…and \(unshown.count - 5) more. See Last carry-over on the Claude page.") }
             return parts.joined(separator: "\n\n")
         }
+
+        /// Everything that happened, for the Last carry-over line.
+        var overview: String {
+            var parts: [String] = []
+            for (count, what) in [(transferred, "carried over"), (deleted, "deleted"), (archived, "archived"),
+                                  (grouped, grouped == 1 ? "added to a group" : "added to groups")] where count > 0 {
+                parts.append((parts.isEmpty ? countText(count, "chat") : "\(count)") + " " + what)
+            }
+            if !issues.isEmpty { parts.append(countText(issues.count, "issue")) }
+            return parts.isEmpty ? "nothing to carry over" : parts.joined(separator: ", ")
+        }
+    }
+
+    /// What opening a space would bring in.
+    struct Pending: Equatable, Sendable {
+        /// Chats to add, update, delete or archive.
+        var chats = 0
+        /// False when only file details were compared, so some of the chats may turn out to need nothing.
+        var confirmed = true
+        /// Chats to file under a sidebar group.
+        var grouped = 0
+        /// Changed chats that would be left alone, and why.
+        var issues: [String] = []
     }
 
     struct SpaceFolders: Sendable {
@@ -655,28 +703,32 @@ enum ClaudeChats {
                                   folders: [UUID: [URL]], cache: ChatSyncCache, ignoringFailures: Bool,
                                   parallelism: Int = syncWorkers) -> [(chat: Chat, stamp: String?)] {
         let chats = chats.filter { !$0.copies.contains(where: \.routine) }
-        let workers = max(1, min(parallelism, chats.count))
+        let stamps = concurrently(chats, parallelism: parallelism) {
+            syncStamp($0, target: target, targetNamespace: targetNamespace, spaces: spaces, projectFolders: folders)
+        }
+        return zip(chats, stamps).compactMap { chat, stamp in
+            let key = ChatSyncCache.key(target.spaceID, chat.id)
+            if let stamp, stamp == cache.stamps[key] || (ignoringFailures && stamp == cache.failed[key]) { return nil }
+            return (chat, stamp)
+        }
+    }
+
+    /// Runs `body` for every item on a few threads and returns the results in order.
+    private static func concurrently<Item: Sendable, Value: Sendable>(_ items: [Item], parallelism: Int = syncWorkers,
+                                                                      _ body: @Sendable (Item) -> Value) -> [Value] {
+        let workers = max(1, min(parallelism, items.count))
         let lock = NSLock()
-        // Workers write under the lock; filtering starts only after they all return.
-        nonisolated(unsafe) var stamps = [String?](repeating: nil, count: chats.count)
-        let run: @Sendable (Int) -> Void = { worker in
-            for index in stride(from: worker, to: chats.count, by: workers) {
+        // Workers write under the lock; reading starts only after they all return.
+        nonisolated(unsafe) var values = [Value?](repeating: nil, count: items.count)
+        DispatchQueue.concurrentPerform(iterations: workers) { worker in
+            for index in stride(from: worker, to: items.count, by: workers) {
                 autoreleasepool {
-                    let stamp = syncStamp(chats[index], target: target, targetNamespace: targetNamespace,
-                                          spaces: spaces, projectFolders: folders)
-                    lock.withLock { stamps[index] = stamp }
+                    let value = body(items[index])
+                    lock.withLock { values[index] = value }
                 }
             }
         }
-        if workers == 1 { run(0) }
-        else { DispatchQueue.concurrentPerform(iterations: workers, execute: run) }
-        return chats.enumerated().compactMap { index, chat in
-            let stamp = stamps[index]
-            let key = ChatSyncCache.key(target.spaceID, chat.id)
-            if cache.version == ChatSyncCache.currentVersion ?? "", let stamp,
-               stamp == cache.stamps[key] || (ignoringFailures && stamp == cache.failed[key]) { return nil }
-            return (chat, stamp)
-        }
+        return values.compactMap { $0 }
     }
 
     // Workers hold the lock; the caller owns these slots after concurrentPerform returns.
@@ -707,7 +759,7 @@ enum ClaudeChats {
                         read: (URL) throws -> Data = { try Data(contentsOf: $0) },
                         observe: (ChatTransfer) -> Void = { _ in },
                         progress: @Sendable (Int, Int) -> Void = { _, _ in }) -> SyncResult {
-        if cache.version != ChatSyncCache.currentVersion ?? "" { cache = ChatSyncCache() }
+        cache.dropOldChecks()
         var result = SyncResult()
         for space in spaces where space.spaceID != target.spaceID {
             let unsupported = namespaces(in: space).reduce(0) { count, namespace in
@@ -724,7 +776,7 @@ enum ClaudeChats {
                 }.count
             }
             if unsupported > 0 {
-                result.issues.append("\(space.name): \(unsupported) Claude Code chat record\(unsupported == 1 ? " could" : "s could") not be read or use an unsupported format. Those chats remain in the original account.")
+                result.issues.append("\(space.name): \(countText(unsupported, "Claude Code chat record")) could not be read or use an unsupported format. Those chats remain in the original account.")
             }
         }
         let all = scan(spaces)
@@ -756,6 +808,8 @@ enum ClaudeChats {
         }
         cache.stamps = cache.stamps.filter { keep($0.key) }
         cache.failed = cache.failed.filter { keep($0.key) }
+        cache.groups = cache.groups.filter { keep($0.key) }
+        cache.reported = cache.reported.filter { targets.contains($0.key) }
         guard !chats.isEmpty else { return result }
         let targetNamespace: URL
         do {
@@ -854,7 +908,7 @@ enum ClaudeChats {
                     observe(transfer)
                     if transfer.kind == .replaceDiverged {
                         cache.failed[key] = unchanged()
-                        result.issues.append("\(chat.title): This chat was continued separately in another account, so \(target.name)'s copy was left unchanged. Use Continue Here on the Chats page to replace it with the most recent copy.")
+                        result.issues.append(issue(ChatError.continuedSeparately(target.name), chat: chat))
                         return
                     }
                     guard transfer.kind != .upToDate else { cache.stamps[key] = unchanged(); return }
@@ -882,32 +936,65 @@ enum ClaudeChats {
         }
         if result.transferred > 0 { removeUnusedStaging(in: targetNamespace, space: target) }
         if !result.stopped {
-            do { result.grouped = try carryGroups(to: target, namespace: targetNamespace, chats: chats, spaces: spaces, backups: backups) }
+            do { result.grouped = try carryGroups(to: target, namespace: targetNamespace, chats: chats, spaces: spaces, cache: &cache, backups: backups) }
             catch { result.issues.append("Chats couldn't be filed under their sidebar groups: \(error.localizedDescription)") }
         }
         return result
     }
 
-    /// Reads records and file metadata only; safe while Claude is running. Failed, unchanged chats do not count.
-    static func pendingChatCount(to target: SpaceFolders, spaces: [SpaceFolders], cache: ChatSyncCache,
-                                 otherSpacesOnly: Bool = false) throws -> Int {
+    /// Finds what a carry-over into `target` would do without changing any chat, so it's safe while Claude is running.
+    /// File details show which chats changed in other spaces. `confirming` also reads those, because many changes need
+    /// nothing here, such as when the chat was carried from here. The answers are remembered in `cache`.
+    static func pending(to target: SpaceFolders, spaces: [SpaceFolders], cache: inout ChatSyncCache, confirming: Bool,
+                        read: @Sendable (URL) throws -> Data = { try Data(contentsOf: $0) }) throws -> Pending {
+        cache.dropOldChecks()
         let all = scan(spaces)
         let removals = deletedElsewhere(all, spaces: spaces, except: target.spaceID).map(\.chat)
             + archivedElsewhere(all, spaces: spaces, except: target.spaceID).map(\.chat)
         let removed = Set(removals.map(\.id))
-        let deletions = Set(removals.filter { $0.copies.contains { $0.spaceID == target.spaceID } }.map(\.id)).count
+        var pending = Pending(chats: Set(removals.filter { $0.copies.contains { $0.spaceID == target.spaceID } }.map(\.id)).count)
         let chats = all.filter { !removed.contains($0.id) }
-        guard !chats.isEmpty else { return deletions }
+        guard !chats.isEmpty else { return pending }
         let namespace = try primaryNamespace(in: target)
-        let work = unsettled(chats, target: target, targetNamespace: namespace, spaces: spaces,
-                             folders: projectFolders(for: spaces), cache: cache, ignoringFailures: true)
-        guard otherSpacesOnly else { return deletions + work.count }
-        return deletions + work.filter { item in
+        let folders = projectFolders(for: spaces)
+        let changed = unsettled(chats, target: target, targetNamespace: namespace, spaces: spaces,
+                                folders: folders, cache: cache, ignoringFailures: true).filter { item in
             guard item.chat.copies.contains(where: { $0.spaceID != target.spaceID }) else { return false }
-            guard cache.version == ChatSyncCache.currentVersion ?? "", let stamp = item.stamp else { return true }
+            guard let stamp = item.stamp else { return true }
             let key = ChatSyncCache.key(target.spaceID, item.chat.id)
             return ![cache.stamps[key], cache.failed[key]].contains { $0?.prefix(64) == stamp.prefix(64) }
-        }.count
+        }
+        pending.grouped = try carryGroups(to: target, namespace: namespace, chats: chats, spaces: spaces, cache: &cache, backups: nil)
+        // Reading hundreds of chats, such as after an update, would take too long to wait for.
+        guard confirming, changed.count <= 40 else {
+            pending.chats += changed.count
+            pending.confirmed = changed.isEmpty
+            return pending
+        }
+        let outcomes = concurrently(changed) { chat, before in
+            let kind = Result { try prepare(chat: chat, target: target, spaces: spaces, targetNamespace: namespace, projectFolders: folders, read: read).kind }
+            let after = syncStamp(chat, target: target, targetNamespace: namespace, spaces: spaces, projectFolders: folders)
+            // Claude may be writing the chat. Only an answer about files that stayed the same is remembered.
+            return (kind: kind, stamp: before == after ? before : nil)
+        }
+        for ((chat, _), (kind, stamp)) in zip(changed, outcomes) {
+            let key = ChatSyncCache.key(target.spaceID, chat.id)
+            func leaveAlone(_ error: Error) {
+                guard let stamp else { pending.chats += 1; return }
+                cache.stamps[key] = nil
+                cache.failed[key] = stamp
+                pending.issues.append(issue(error, chat: chat))
+            }
+            switch kind {
+            case .success(.upToDate), .failure(ChatError.removedInTarget), .failure(ChatError.clearedInTarget):
+                cache.stamps[key] = stamp
+                cache.failed[key] = nil
+            case .success(.replaceDiverged): leaveAlone(ChatError.continuedSeparately(target.name))
+            case .success: pending.chats += 1
+            case .failure(let error): leaveAlone(error)
+            }
+        }
+        return pending
     }
 
     // MARK: Deletions
@@ -1676,10 +1763,12 @@ enum ClaudeChats {
     }
 
     /// Files each chat in `namespace` that has no group there under the target account's group with the same name as its
-    /// group in the most recently used other space holding it. A chat that space keeps ungrouped stays ungrouped.
-    /// The target's Claude must be stopped. Its settings file is saved in the backups first. Returns the chats filed.
+    /// group in the most recently used other space holding it. A chat that space keeps ungrouped stays ungrouped, and so
+    /// does one that was in that group here before. Returns the number of chats filed.
+    /// The target's Claude must be stopped, and its settings file is saved in `backups` first. Without `backups` this only
+    /// counts the chats, which is safe while Claude is running.
     static func carryGroups(to target: SpaceFolders, namespace: URL, chats: [Chat], spaces: [SpaceFolders],
-                            backups: URL, now: Date = Date()) throws -> Int {
+                            cache: inout ChatSyncCache, backups: URL?, now: Date = Date()) throws -> Int {
         let url = desktopConfig(target)
         guard var object = jsonFile(url), var preferences = object["preferences"] as? [String: Any],
               var prefs = preferences["epitaxyPrefs"] as? [String: Any] else { return 0 }
@@ -1701,9 +1790,10 @@ enum ClaudeChats {
             sources[space.spaceID] = (prefs, modified)
         }
         let present = Set(records(in: namespace, spaceID: target.spaceID).map(\.sessionID))
-        var filed = 0
+        var filed: [String: String] = [:]
         for chat in chats where present.contains(chat.id) {
-            let key = "code:" + chat.id
+            let key = "code:" + chat.id, cacheKey = ChatSyncCache.key(target.spaceID, chat.id)
+            if let id = assignments[key] as? String { cache.groups[cacheKey] = id }
             guard assignments[key] == nil,
                   let copy = chat.copies.filter({ sources[$0.spaceID] != nil }).max(by: {
                       let (a, b) = (sources[$0.spaceID]!.modified, sources[$1.spaceID]!.modified)
@@ -1713,7 +1803,8 @@ enum ClaudeChats {
             let sourceScope = copy.namespace.deletingLastPathComponent().lastPathComponent + "/" + copy.namespace.lastPathComponent
             guard let id = (scope(source, groupScopes, sourceScope)?["assignments"] as? [String: Any])?[key] as? String,
                   let name = codeGroups(source, scope: sourceScope).first(where: { $0.id == id })?.name,
-                  let group = targetGroups.first(where: { sameGroupName($0.name, name) }) else { continue }
+                  let group = targetGroups.first(where: { sameGroupName($0.name, name) }),
+                  cache.groups[cacheKey] != group.id else { continue }
             assignments[key] = group.id
             var members = order[group.id] as? [Any] ?? []
             if !members.contains(where: { $0 as? String == key }) { members.append(key) }
@@ -1721,9 +1812,9 @@ enum ClaudeChats {
             if !listed.contains(where: { ($0 as? [String: Any])?["id"] as? String == group.id }) {
                 listed.append(["id": group.id, "name": group.name, "mode": "code"])
             }
-            filed += 1
+            filed[cacheKey] = group.id
         }
-        guard filed > 0 else { return 0 }
+        guard !filed.isEmpty, let backups else { return filed.count }
         guard !isDefaultFolder(url) else { throw LaunchError.invalidSetting("Chat carry-over can't write to Claude's default folders.") }
         own["groups"] = listed
         own["assignments"] = assignments
@@ -1737,7 +1828,8 @@ enum ClaudeChats {
         let folder = try backupFolder(in: backups, chatID: "sidebar", now: now)
         try FileManager.default.copyItem(at: url, to: folder.appendingPathComponent(url.lastPathComponent))
         try writeAtomically(data, to: url)
-        return filed
+        cache.groups.merge(filed) { _, new in new }
+        return filed.count
     }
 
     static func continueURL(chatID: String) -> URL? {

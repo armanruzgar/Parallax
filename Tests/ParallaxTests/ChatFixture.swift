@@ -82,6 +82,17 @@ class ChatFixture: XCTestCase {
         try ClaudeChats.prepare(chat: XCTUnwrap(ClaudeChats.scan(spaces).first { $0.id == chatID }), target: target, spaces: spaces)
     }
 
+    /// What opening the space would bring in, checked as closely as before asking to quit Claude.
+    func pending(_ target: ClaudeChats.SpaceFolders, _ spaces: [ClaudeChats.SpaceFolders]) throws -> ClaudeChats.Pending {
+        var cache = ChatSyncCache()
+        return try pending(target, spaces, &cache)
+    }
+
+    func pending(_ target: ClaudeChats.SpaceFolders, _ spaces: [ClaudeChats.SpaceFolders], _ cache: inout ChatSyncCache,
+                 confirming: Bool = true) throws -> ClaudeChats.Pending {
+        try ClaudeChats.pending(to: target, spaces: spaces, cache: &cache, confirming: confirming)
+    }
+
     func savedFiles() throws -> [URL] {
         guard FileManager.default.fileExists(atPath: backups.path) else { return [] }
         return try FileManager.default.subpathsOfDirectory(atPath: backups.path).map { backups.appendingPathComponent($0) }

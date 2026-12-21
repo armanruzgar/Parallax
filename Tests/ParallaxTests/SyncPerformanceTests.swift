@@ -105,33 +105,32 @@ final class SyncPerformanceTests: ChatFixture {
     func testPendingChatCount() throws {
         let a = space("A"), b = space("B")
         var cache = ChatSyncCache()
-        XCTAssertEqual(try ClaudeChats.pendingChatCount(to: b, spaces: [a, b], cache: cache), 0)
+        /// Both ways of checking must agree here. A carry-over looks at this many chats.
+        func check(_ expected: Int, thenLooksAt total: Int, line: UInt = #line) throws {
+            for confirming in [false, true] {
+                XCTAssertEqual(try pending(b, [a, b], &cache, confirming: confirming).chats, expected, line: line)
+            }
+            XCTAssertEqual(ClaudeChats.syncAll(to: b, spaces: [a, b], backups: backups, cache: &cache).total, total, line: line)
+        }
+        XCTAssertEqual(try pending(b, [a, b], &cache), .init())
         try writeNativeChat(in: a, lines: [line("user", "hi")], lastActivity: 100)
-        XCTAssertThrowsError(try ClaudeChats.pendingChatCount(to: b, spaces: [a, b], cache: cache))
+        XCTAssertThrowsError(try pending(b, [a, b], &cache))
         _ = try namespace(b)
-        let pending = try ClaudeChats.pendingChatCount(to: b, spaces: [a, b], cache: cache)
-        XCTAssertEqual(ClaudeChats.syncAll(to: b, spaces: [a, b], backups: backups, cache: &cache).checked, pending)
-        XCTAssertEqual(try ClaudeChats.pendingChatCount(to: b, spaces: [a, b], cache: cache), 1)
-        XCTAssertEqual(try ClaudeChats.pendingChatCount(to: b, spaces: [a, b], cache: cache, otherSpacesOnly: true), 0)
-        _ = ClaudeChats.syncAll(to: b, spaces: [a, b], backups: backups, cache: &cache)
-        XCTAssertEqual(try ClaudeChats.pendingChatCount(to: b, spaces: [a, b], cache: cache), 0)
+        try check(1, thenLooksAt: 1)
+        try check(0, thenLooksAt: 1) // Its own new copy
+        try check(0, thenLooksAt: 0)
         try append("more", to: native(a))
-        for other in [false, true] { XCTAssertEqual(try ClaudeChats.pendingChatCount(to: b, spaces: [a, b], cache: cache, otherSpacesOnly: other), 1) }
-        _ = ClaudeChats.syncAll(to: b, spaces: [a, b], backups: backups, cache: &cache)
-        _ = ClaudeChats.syncAll(to: b, spaces: [a, b], backups: backups, cache: &cache)
+        try check(1, thenLooksAt: 1)
+        try check(0, thenLooksAt: 1)
         try append("target only", to: native(b))
-        XCTAssertEqual(try ClaudeChats.pendingChatCount(to: b, spaces: [a, b], cache: cache), 1)
-        XCTAssertEqual(try ClaudeChats.pendingChatCount(to: b, spaces: [a, b], cache: cache, otherSpacesOnly: true), 0)
-        _ = ClaudeChats.syncAll(to: b, spaces: [a, b], backups: backups, cache: &cache)
+        try check(0, thenLooksAt: 1)
         try writeNativeChat(in: b, lines: [line("user", "target chat")], lastActivity: 100, chatID: "local_own", cliSessionID: "own")
-        XCTAssertEqual(try ClaudeChats.pendingChatCount(to: b, spaces: [a, b], cache: cache), 1)
-        XCTAssertEqual(try ClaudeChats.pendingChatCount(to: b, spaces: [a, b], cache: cache, otherSpacesOnly: true), 0)
-        _ = ClaudeChats.syncAll(to: b, spaces: [a, b], backups: backups, cache: &cache)
+        try check(0, thenLooksAt: 1)
         try writeNativeChat(in: a, lines: ["{broken"], lastActivity: 300, chatID: "local_failed", cliSessionID: "failed")
         for _ in 0..<2 {
             let result = ClaudeChats.syncAll(to: b, spaces: [a, b], backups: backups, cache: &cache)
             XCTAssertEqual(result.issues.count, 1); XCTAssertEqual(result.checked, 1)
-            XCTAssertEqual(try ClaudeChats.pendingChatCount(to: b, spaces: [a, b], cache: cache), 0)
+            XCTAssertEqual(try pending(b, [a, b], &cache), .init())
         }
     }
 
@@ -140,9 +139,11 @@ final class SyncPerformanceTests: ChatFixture {
         try writeNativeChat(in: a, lines: [line("user", "hi")], lastActivity: 100)
         _ = try namespace(b)
         var cache = ChatSyncCache()
+        /// The number of chats a carry-over looks at.
+        func looksAt() -> Int { ClaudeChats.syncAll(to: b, spaces: [a, b], backups: backups, cache: &cache).total }
         func settle() throws {
-            for _ in 0..<2 { _ = ClaudeChats.syncAll(to: b, spaces: [a, b], backups: backups, cache: &cache) }
-            XCTAssertEqual(try ClaudeChats.pendingChatCount(to: b, spaces: [a, b], cache: cache), 0)
+            for _ in 0..<2 { _ = looksAt() }
+            XCTAssertEqual(looksAt(), 0)
         }
         try settle()
         let changes: [() throws -> Void] = [
@@ -155,17 +156,17 @@ final class SyncPerformanceTests: ChatFixture {
                 try Data(contentsOf: self.native(a)).write(to: url)
             },
         ]
-        for change in changes { try change(); XCTAssertEqual(try ClaudeChats.pendingChatCount(to: b, spaces: [a, b], cache: cache), 1); try settle() }
+        for change in changes { try change(); XCTAssertEqual(looksAt(), 1); try settle() }
         let tombstone = try namespace(b).appendingPathComponent("deleted_" + chatID.dropFirst(6))
         try Data().write(to: tombstone)
         try settle()
         try FileManager.default.removeItem(at: tombstone)
-        XCTAssertEqual(try ClaudeChats.pendingChatCount(to: b, spaces: [a, b], cache: cache), 1)
+        XCTAssertEqual(looksAt(), 1)
         try settle()
         try editRecord(b) { $0["isArchived"] = true }
         try settle()
         try editRecord(b) { $0["isArchived"] = false }
-        XCTAssertEqual(try ClaudeChats.pendingChatCount(to: b, spaces: [a, b], cache: cache), 1)
+        XCTAssertEqual(looksAt(), 1)
     }
 
     func testStampsAreScopedToTargetAndNamespace() throws {
@@ -177,7 +178,7 @@ final class SyncPerformanceTests: ChatFixture {
         XCTAssertEqual(ClaudeChats.syncAll(to: c, spaces: [a, b, c], backups: backups, cache: &cache).transferred, 1)
         let newer = try namespace(b, account: "new")
         try Data(#"{"lastKnownAccountUuid":"new"}"#.utf8).write(to: b.sessions.deletingLastPathComponent().appendingPathComponent("config.json"))
-        XCTAssertEqual(try ClaudeChats.pendingChatCount(to: b, spaces: [a, b, c], cache: cache), 1)
+        XCTAssertEqual(try pending(b, [a, b, c], &cache).chats, 1)
         XCTAssertEqual(ClaudeChats.syncAll(to: b, spaces: [a, b, c], backups: backups, cache: &cache).transferred, 1)
         XCTAssertTrue(FileManager.default.fileExists(atPath: newer.appendingPathComponent(chatID + ".json").path))
     }
@@ -193,9 +194,9 @@ final class SyncPerformanceTests: ChatFixture {
         _ = try namespace(b)
         var cache = ChatSyncCache()
         for _ in 0..<2 { _ = ClaudeChats.syncAll(to: b, spaces: [a, b], backups: backups, cache: &cache) }
-        XCTAssertEqual(try ClaudeChats.pendingChatCount(to: b, spaces: [a, b], cache: cache), 0)
+        XCTAssertEqual(try pending(b, [a, b], &cache).chats, 0)
         try append("continued", to: actual)
-        XCTAssertEqual(try ClaudeChats.pendingChatCount(to: b, spaces: [a, b], cache: cache), 1)
+        XCTAssertEqual(try pending(b, [a, b], &cache).chats, 1)
         XCTAssertEqual(ClaudeChats.syncAll(to: b, spaces: [a, b], backups: backups, cache: &cache).transferred, 1)
     }
 
@@ -211,7 +212,8 @@ final class SyncPerformanceTests: ChatFixture {
         let url = root.appendingPathComponent("cache.json")
         try JSONEncoder().encode(stale).write(to: url)
         XCTAssertTrue(ChatSyncCache.load(from: url).stamps.isEmpty)
-        XCTAssertEqual(try ClaudeChats.pendingChatCount(to: b, spaces: [a, b], cache: stale), 1)
+        var checked = stale
+        XCTAssertEqual(try pending(b, [a, b], &checked).chats, 1)
         XCTAssertEqual(ClaudeChats.syncAll(to: b, spaces: [a, b], backups: backups, cache: &stale).transferred, 1)
         try Data("{broken".utf8).write(to: url)
         XCTAssertTrue(ChatSyncCache.load(from: url).stamps.isEmpty)
@@ -221,14 +223,26 @@ final class SyncPerformanceTests: ChatFixture {
         var reads = 0
         _ = try ClaudeChats.prepare(chat: ClaudeChats.scan([a, b])[0], target: b, spaces: [a, b], read: { url in reads += 1; return try Data(contentsOf: url) })
         XCTAssertGreaterThan(reads, 0)
-        if ChatSyncCache.currentVersion != nil {
-            stale.save(to: url)
-            XCTAssertEqual(ChatSyncCache.load(from: url).stamps, stale.stamps)
-        } else {
-            try FileManager.default.removeItem(at: url)
-            stale.save(to: url)
-            XCTAssertFalse(FileManager.default.fileExists(atPath: url.path))
-        }
+        XCTAssertFalse(stale.stamps.isEmpty)
+        stale.save(to: url)
+        // Without a version there's no telling which build checked the chats.
+        XCTAssertEqual(ChatSyncCache.load(from: url).stamps, ChatSyncCache.currentVersion == nil ? [:] : stale.stamps)
+    }
+
+    func testAnotherVersionChecksChatsAgainButRemembersWhatTheUserWasTold() throws {
+        let b = space("B"), url = root.appendingPathComponent("cache.json"), key = ChatSyncCache.key(b.spaceID, chatID)
+        var old = ChatSyncCache()
+        old.version = "0-x"
+        old.stamps[key] = "stamp"; old.failed[key] = "stamp"
+        old.reported[b.spaceID.uuidString] = ["Old chat: problem"]; old.groups[key] = "cg"
+        let expected = ChatSyncCache(reported: old.reported, groups: old.groups)
+        old.save(to: url)
+        XCTAssertEqual(ChatSyncCache.load(from: url), expected)
+        old.dropOldChecks()
+        XCTAssertEqual(old, expected)
+        // Files from before these were kept can't be read, which only means another full check.
+        try Data(#"{"version":"1-1","stamps":{},"failed":{}}"#.utf8).write(to: url)
+        XCTAssertEqual(ChatSyncCache.load(from: url), ChatSyncCache())
     }
 
     func testDeletedChatWithCorruptNewestSourceProducesNoIssue() throws {

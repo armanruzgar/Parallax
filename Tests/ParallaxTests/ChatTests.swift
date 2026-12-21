@@ -553,7 +553,7 @@ final class ChatTests: ChatFixture {
             XCTAssertEqual(result.transferred, 0)
             XCTAssertEqual(result.issues.count, 1)
             XCTAssertTrue(try XCTUnwrap(result.summary).contains("Continue Here"))
-            XCTAssertEqual(try ClaudeChats.pendingChatCount(to: b, spaces: [a, b], cache: cache), 0)
+            XCTAssertEqual(try pending(b, [a, b], &cache), .init())
             XCTAssertEqual(try Data(contentsOf: native(b)), original)
         }
         XCTAssertTrue(try savedFiles().isEmpty)

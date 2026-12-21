@@ -204,3 +204,6 @@ enum Paths {
             .appendingPathComponent(spaceID.uuidString.lowercased(), isDirectory: true).path
     }
 }
+
+/// "1 chat", "3 chats".
+func countText(_ count: Int, _ noun: String) -> String { "\(count) \(noun)\(count == 1 ? "" : "s")" }

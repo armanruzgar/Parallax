@@ -78,7 +78,9 @@ struct ChatsView: View {
                     Text(chat.title).font(.title2.weight(.semibold)).textSelection(.enabled)
                     LabeledContent("Project") { Text(chat.newest.cwd).textSelection(.enabled) }
                     LabeledContent("Last message") { Text(chat.lastActivity, format: .dateTime) }
-                    LabeledContent("Latest in") { Text(spaceName(chat.newest.spaceID)) }
+                    LabeledContent("Latest in") {
+                        Text(spaces.map(\.space).filter { chat.latestSpaces.contains($0.id) }.map(\.name).joined(separator: ", "))
+                    }
                     Divider()
                     Text("Continue in").font(.headline)
                     ForEach(spaces, id: \.space.id) { pair in
@@ -98,7 +100,7 @@ struct ChatsView: View {
                         .padding(.vertical, 4)
                     }
                     if let hint { Text(hint).font(.caption).foregroundStyle(.secondary) }
-                    Text("Messages, titles, sub-chat nesting, and accepted chat approvals carry over. Each space keeps its own permission mode, model, worktree, and tool grants for a chat in the same project. Sign-ins and claude.ai artifacts stay with each account.")
+                    Text("Messages, names, sub-chats and accepted chat approvals carry over, and a new copy starts with the chat's settings. After that, each space keeps its own settings, permission mode, worktree and tool grants. Sign-ins and claude.ai artifacts stay with each account.")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
@@ -114,7 +116,7 @@ struct ChatsView: View {
     }
 
     private func status(_ chat: Chat, in spaceID: UUID) -> String {
-        if chat.newest.spaceID == spaceID { return "Has the latest messages" }
+        if chat.latestSpaces.contains(spaceID) { return "Has the latest messages" }
         return chat.copies.contains { $0.spaceID == spaceID } ? "Has an older copy" : "Doesn't have this chat yet"
     }
 

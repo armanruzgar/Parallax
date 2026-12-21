@@ -122,6 +122,48 @@ final class SidebarTests: ChatFixture {
         XCTAssertEqual(try groupScope(b, "acct/org")["assignments"] as? NSDictionary, ["code:" + chatID: "cg-b"] as NSDictionary)
     }
 
+    func testGroupChangeAloneIsFoundWithoutWriting() throws {
+        let a = space("A"), b = space("B")
+        try writeNativeChat(in: a, lines: [line("user", "one")], lastActivity: 100)
+        _ = try namespace(b, account: "acctB", org: "orgB")
+        var cache = ChatSyncCache()
+        for target in [b, a] { _ = ClaudeChats.syncAll(to: target, spaces: [a, b], backups: backups, cache: &cache) }
+        try writeConfig(b, prefs: ["dframe-group-scopes": ["acctB/orgB": ["groups": [["id": "cg-b", "name": "FLOW", "mode": "code"]]]]], modified: 1_000)
+        XCTAssertEqual(try pending(b, [a, b], &cache), .init())
+        try writeConfig(a, prefs: ["dframe-group-scopes": ["acct/org": filed(chatID, in: "cg-a")]], modified: 2_000)
+        let before = try Data(contentsOf: ClaudeChats.desktopConfig(b))
+        for _ in 0..<2 { XCTAssertEqual(try pending(b, [a, b], &cache), .init(grouped: 1)) }
+        XCTAssertEqual(try Data(contentsOf: ClaudeChats.desktopConfig(b)), before)
+        XCTAssertTrue(sidebarBackups().isEmpty)
+        let result = ClaudeChats.syncAll(to: b, spaces: [a, b], backups: backups, cache: &cache)
+        XCTAssertEqual(result.grouped, 1)
+        XCTAssertNil(result.summary, "Groups alone aren't worth an alert")
+        XCTAssertEqual(try pending(b, [a, b], &cache), .init())
+    }
+
+    func testChatTakenOutOfAGroupIsNotPutBack() throws {
+        let a = space("A"), b = space("B")
+        for space in [a, b] { try writeNativeChat(in: space, lines: [line("user", "one")], lastActivity: 100) }
+        func write(_ space: ClaudeChats.SpaceFolders, group: String, holding: Bool, modified: Double) throws {
+            let scope = holding ? filed(chatID, in: group) : ["groups": [["id": group, "name": "FLOW", "mode": "code"]]]
+            try writeConfig(space, prefs: ["dframe-group-scopes": ["acct/org": scope]], modified: modified)
+        }
+        try write(a, group: "cg-a", holding: true, modified: 2_000)
+        for filedByUser in [false, true] {
+            var cache = ChatSyncCache()
+            try write(b, group: "cg-b", holding: filedByUser, modified: 1_000)
+            XCTAssertEqual(try pending(b, [a, b], &cache).grouped, filedByUser ? 0 : 1)
+            XCTAssertEqual(ClaudeChats.syncAll(to: b, spaces: [a, b], backups: backups, cache: &cache).grouped, filedByUser ? 0 : 1)
+            // The user takes it out in B, and A is used again later.
+            try write(b, group: "cg-b", holding: false, modified: 1_500)
+            XCTAssertEqual(try pending(b, [a, b], &cache).grouped, 0)
+            XCTAssertEqual(ClaudeChats.syncAll(to: b, spaces: [a, b], backups: backups, cache: &cache).grouped, 0)
+            // A group made anew is another group.
+            try write(b, group: "cg-new", holding: false, modified: 1_600)
+            XCTAssertEqual(ClaudeChats.syncAll(to: b, spaces: [a, b], backups: backups, cache: &cache).grouped, 1)
+        }
+    }
+
     func testTargetGroupsAreNeitherChangedNorMade() throws {
         let a = space("A"), b = space("B")
         for space in [a, b] { try writeNativeChat(in: space, lines: [line("user", "one")], lastActivity: 100) }

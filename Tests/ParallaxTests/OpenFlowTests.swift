@@ -34,7 +34,7 @@ final class OpenFlowTests: ChatFixture {
 
     @MainActor
     private func model(_ spaces: [ClaudeChats.SpaceFolders]) throws -> AppModel {
-        for space in spaces where !ClaudeChats.namespaces(in: space).isEmpty { try writeCookies(in: space) }
+        for space in spaces where !ClaudeChats.namespaces(in: space).isEmpty && ClaudeChats.hasSignIn(space) != true { try writeCookies(in: space) }
         let appURL = root.appendingPathComponent("Synthetic.app")
         try FileManager.default.createDirectory(at: appURL, withIntermediateDirectories: true)
         let model = AppModel(support: root.appendingPathComponent("support"), defaults: MemoryDefaults(), startServices: false, hooks: testHooks())
@@ -232,6 +232,7 @@ final class OpenFlowTests: ChatFixture {
     @MainActor
     func testBrandNewSpaceAndFirstSignInRouting() async throws {
         let a = space("A"), b = space("B")
+        try writeNativeChat(in: a, lines: [line("user", "one")], lastActivity: 100)
         let model = try model([a, b])
         var launches = 0
         model.openInstance = { _, _, _ in launches += 1; throw LaunchError.appMissing("Synthetic") }
@@ -239,7 +240,7 @@ final class OpenFlowTests: ChatFixture {
         XCTAssertEqual(launches, 1)
         XCTAssertEqual(model.syncsStarted, 0)
         XCTAssertNil(model.pendingClaudeOpen)
-        XCTAssertTrue(model.notice?.contains("open the Code tab once") == true)
+        XCTAssertTrue(model.notice?.contains("After you sign in, open the Code tab once in B") == true)
         model.running[a.spaceID] = .current
         await model.open(b.spaceID, in: model.apps[0].id)
         XCTAssertEqual(model.pendingClaudeOpen?.firstSignIn, true)
@@ -433,6 +434,114 @@ final class OpenFlowTests: ChatFixture {
         await model.openClaudeSpace(b.spaceID)
         XCTAssertNil(model.notice)
         XCTAssertEqual(model.lastSync?.result.issues.count, 1)
+    }
+
+    @MainActor
+    func testOldProblemsAreNotAnnouncedAgainAfterARestart() async throws {
+        let a = space("A"), b = space("B"), c = space("C")
+        try writeNativeChat(in: a, lines: ["broken"], lastActivity: 100, title: "Old chat")
+        for space in [b, c] { _ = try namespace(space) }
+        for run in 0..<3 {
+            try writeNativeChat(in: a, lines: [line("user", "new")], lastActivity: 1_000, chatID: "local_\(run)", cliSessionID: "new-\(run)")
+            let model = try model([a, b, c])
+            model.openInstance = { _, _, _ in .current }
+            await model.openClaudeSpace(run == 1 ? c.spaceID : b.spaceID)
+            XCTAssertEqual(model.lastSync?.result.transferred, run == 2 ? 2 : run + 1)
+            XCTAssertEqual(model.lastSync?.result.issues.count, 1, "It stays listed")
+            XCTAssertEqual(model.notice?.contains("Old chat: ") == true, run == 0, model.notice ?? "none")
+        }
+        // Once it's gone it would be news again.
+        try Data((line("user", "fixed") + "\n").utf8).write(to: native(a))
+        for (contents, announced) in [(nil, false), ("broken again", true)] {
+            if let contents { try writeNativeChat(in: a, lines: [contents], lastActivity: 2_000, chatID: "local_other", cliSessionID: "other", title: "Old chat") }
+            let model = try model([a, b, c])
+            model.openInstance = { _, _, _ in .current }
+            for target in [b, c] { await model.openClaudeSpace(target.spaceID) }
+            XCTAssertEqual(model.notice?.contains("Old chat: ") == true, announced, model.notice ?? "none")
+        }
+    }
+
+    @MainActor
+    func testChatLeftAloneIsReportedOnceWithoutQuittingClaude() async throws {
+        let a = space("A"), b = space("B")
+        try writeNativeChat(in: a, lines: [line("user", "hi"), line("user", "in A")], lastActivity: 200)
+        try writeNativeChat(in: b, lines: [line("user", "hi"), line("user", "in B")], lastActivity: 100)
+        let model = try model([a, b])
+        model.running[b.spaceID] = .current
+        for change in 0..<3 {
+            if change > 0 { try append("more \(change)", to: native(a)) }
+            await model.openClaudeSpace(b.spaceID)
+            XCTAssertNil(model.pendingClaudeOpen)
+            XCTAssertEqual(model.syncsStarted, 0)
+            XCTAssertEqual(model.notice?.contains("continued separately") == true, change == 0, model.notice ?? "none")
+            XCTAssertEqual(model.lastSync?.result.issues.count, 1)
+            model.notice = nil
+        }
+        // With something to bring in as well, it asks as usual.
+        try writeNativeChat(in: a, lines: [line("user", "new")], lastActivity: 300, chatID: "local_new", cliSessionID: "new")
+        await model.openClaudeSpace(b.spaceID)
+        XCTAssertEqual(model.pendingClaudeOpen?.pending, 1)
+        XCTAssertEqual(model.pendingClaudeOpen?.confirmed, true)
+    }
+
+    @MainActor
+    func testOpenSpaceIsNotInterruptedForItsOwnChats() async throws {
+        let a = space("A"), b = space("B")
+        try writeNativeChat(in: a, lines: [line("user", "one")], lastActivity: 100)
+        _ = try namespace(b)
+        let model = try model([a, b])
+        model.openInstance = { _, _, _ in .current }
+        await model.openClaudeSpace(b.spaceID)
+        model.running[a.spaceID] = .current
+        await model.openClaudeSpace(a.spaceID)
+        XCTAssertNil(model.pendingClaudeOpen)
+        XCTAssertNil(model.notice)
+        XCTAssertEqual(model.syncsStarted, 1)
+    }
+
+    @MainActor
+    func testGroupChangesAreCarriedOnlyWhenNothingHasToQuit() async throws {
+        let a = space("A"), b = space("B")
+        for space in [a, b] { try writeNativeChat(in: space, lines: [line("user", "one")], lastActivity: 100) }
+        func write(_ space: ClaudeChats.SpaceFolders, _ scope: [String: Any]) throws {
+            try JSONSerialization.data(withJSONObject: ["preferences": ["epitaxyPrefs": ["dframe-group-scopes": ["acct/org": scope]]]])
+                .write(to: ClaudeChats.desktopConfig(space))
+        }
+        let group = ["id": "cg", "name": "FLOW", "mode": "code"]
+        try write(b, ["groups": [group]])
+        let model = try model([a, b])
+        model.openInstance = { _, _, _ in .current }
+        await model.openClaudeSpace(b.spaceID)
+        try write(a, ["groups": [group], "assignments": ["code:" + chatID: "cg"]])
+        let started = model.syncsStarted
+        model.running[b.spaceID] = .current
+        await model.openClaudeSpace(b.spaceID)
+        XCTAssertNil(model.pendingClaudeOpen)
+        XCTAssertEqual(model.syncsStarted, started)
+        model.running = [:]
+        await model.openClaudeSpace(b.spaceID)
+        XCTAssertEqual(model.syncsStarted, started + 1)
+        XCTAssertEqual(model.lastSync?.result.overview, "1 chat added to a group")
+        XCTAssertNil(model.notice)
+    }
+
+    @MainActor
+    func testSpaceWithoutAChatFolderSaysHowToGetChats() async throws {
+        let a = space("A"), b = space("B")
+        try writeNativeChat(in: a, lines: [line("user", "one")], lastActivity: 100)
+        let model = try model([a, b])
+        model.openInstance = { _, _, _ in .current }
+        model.apps[0].spaces[1].lastOpened = Date()
+        try writeCookies(in: b)
+        await model.openClaudeSpace(b.spaceID)
+        XCTAssertEqual(model.notice, "Open the Code tab once in B, then open this space again here to bring in chats from your other spaces.")
+        model.notice = nil
+        await model.openClaudeSpace(b.spaceID)
+        XCTAssertNil(model.notice, "Once is enough")
+        model.running = [:]
+        _ = try namespace(b)
+        await model.openClaudeSpace(b.spaceID)
+        XCTAssertEqual(model.lastSync?.result.transferred, 1)
     }
 
     @MainActor

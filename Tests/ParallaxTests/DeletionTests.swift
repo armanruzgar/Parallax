@@ -13,7 +13,7 @@ final class DeletionTests: ChatFixture {
         try writeNativeChat(in: a, lines: [line("user", "one")], lastActivity: 100)
         try writeNativeChat(in: b, lines: [line("user", "one")], lastActivity: 100)
         try deleteInClaude(a, at: 200)
-        XCTAssertEqual(try ClaudeChats.pendingChatCount(to: b, spaces: [a, b], cache: ChatSyncCache(), otherSpacesOnly: true), 1)
+        XCTAssertEqual(try pending(b, [a, b]).chats, 1)
 
         let result = ClaudeChats.syncAll(to: b, spaces: [a, b], backups: backups)
         XCTAssertEqual(result.deleted, 1)
@@ -24,7 +24,7 @@ final class DeletionTests: ChatFixture {
         XCTAssertEqual(try savedFiles().map(\.lastPathComponent), [chatID + ".json"])
         XCTAssertTrue(FileManager.default.fileExists(atPath: native(b).path), "Messages stay on disk")
         XCTAssertTrue(ClaudeChats.scan([a, b]).isEmpty)
-        XCTAssertEqual(try ClaudeChats.pendingChatCount(to: b, spaces: [a, b], cache: ChatSyncCache(), otherSpacesOnly: true), 0)
+        XCTAssertEqual(try pending(b, [a, b]).chats, 0)
     }
 
     func testChatUsedAfterTheDeletionIsKept() throws {
@@ -46,7 +46,7 @@ final class DeletionTests: ChatFixture {
         try deleteInClaude(a, at: 200)
         let spaces = [a, b, c]
         XCTAssertEqual(ClaudeChats.deletedElsewhere(ClaudeChats.scan(spaces), spaces: spaces).map(\.chat.id), [chatID])
-        XCTAssertEqual(try ClaudeChats.pendingChatCount(to: b, spaces: spaces, cache: ChatSyncCache(), otherSpacesOnly: true), 0)
+        XCTAssertEqual(try pending(b, spaces).chats, 0)
         let result = ClaudeChats.syncAll(to: b, spaces: spaces, backups: backups)
         XCTAssertEqual(result.transferred, 0)
         XCTAssertFalse(FileManager.default.fileExists(atPath: try recordURL(b).path))

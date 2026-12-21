@@ -76,7 +76,7 @@ final class SyncCacheTests: ChatFixture {
         })
         XCTAssertEqual(result.transferred, 0)
         XCTAssertNil(cache.stamps[ChatSyncCache.key(b.spaceID, chatID)])
-        XCTAssertEqual(try ClaudeChats.pendingChatCount(to: b, spaces: [a, b], cache: cache), 1)
+        XCTAssertEqual(try pending(b, [a, b], &cache).chats, 1)
         XCTAssertEqual(ClaudeChats.syncAll(to: b, spaces: [a, b], backups: backups, cache: &cache).transferred, 1)
     }
 

@@ -14,7 +14,7 @@ final class ArchiveTests: ChatFixture {
         try writeNativeChat(in: a, lines: [line("user", "one")], lastActivity: 100_000)
         try writeNativeChat(in: b, lines: [line("user", "one")], lastActivity: 100_000)
         try archiveInClaude(a, at: 200_000)
-        XCTAssertEqual(try ClaudeChats.pendingChatCount(to: b, spaces: [a, b], cache: ChatSyncCache(), otherSpacesOnly: true), 1)
+        XCTAssertEqual(try pending(b, [a, b]).chats, 1)
 
         let result = ClaudeChats.syncAll(to: b, spaces: [a, b], backups: backups)
         XCTAssertEqual(result.archived, 1)
@@ -24,7 +24,7 @@ final class ArchiveTests: ChatFixture {
         XCTAssertEqual(try savedFiles().map(\.lastPathComponent), [chatID + ".json"])
         XCTAssertTrue(FileManager.default.fileExists(atPath: native(b).path), "Messages stay on disk")
         XCTAssertTrue(ClaudeChats.scan([a, b]).isEmpty)
-        XCTAssertEqual(try ClaudeChats.pendingChatCount(to: b, spaces: [a, b], cache: ChatSyncCache(), otherSpacesOnly: true), 0)
+        XCTAssertEqual(try pending(b, [a, b]).chats, 0)
     }
 
     func testChatUsedAfterTheArchiveIsKept() throws {

@@ -27,7 +27,7 @@ struct ContentView: View {
                             AppIcon(path: app.path).frame(width: 24, height: 24)
                             VStack(alignment: .leading, spacing: 1) {
                                 Text(app.name)
-                                Text(spaceCount(app)).font(.caption).foregroundStyle(.secondary)
+                                Text(countText(app.spaces.count, "space")).font(.caption).foregroundStyle(.secondary)
                             }
                         }
                         .tag(SidebarItem.app(app.id))
@@ -93,14 +93,7 @@ struct ContentView: View {
             Button(pending.firstSignIn ? "Open Without Quitting" : pending.targetRunning ? "Show Without Updating" : "Open Without Updating") {
                 Task { await model.openClaudeSpace(pending.id, choice: .withoutQuitting) }
             }
-        } message: { pending in
-            if pending.firstSignIn {
-                Text("\(pending.space.name) isn't signed in. While another Claude window is open, the sign-in link opens there instead, so Claude will close in \(pending.quitting.joined(separator: ", ")) first."
-                     + (pending.pending.map { $0 > 0 && !pending.targetRunning ? " \($0) \($0 == 1 ? "chat" : "chats") changed in your other spaces \($0 == 1 ? "is" : "are") carried over before it opens." : "" } ?? ""))
-            } else {
-                Text((pending.pending.map { $0 > 0 ? "\($0) \($0 == 1 ? "chat" : "chats") changed in your other spaces. " : "" } ?? "") + "Claude will be closed in \(pending.quitting.joined(separator: ", ")) so their files can be updated safely. Finish any reply in progress first. Replaced copies are backed up.")
-            }
-        }
+        } message: { Text($0.message) }
         .confirmationDialog("Restore saved spaces?", isPresented: Binding(get: { model.recoveryDate != nil }, set: { if !$0 { model.dismissRecovery() } }), titleVisibility: .visible) {
             Button("Restore") { model.restoreState() }
             Button("Not Now", role: .cancel) { model.dismissRecovery() }
@@ -138,10 +131,6 @@ struct ContentView: View {
                 model.importedFromPreviousVersion = false
             }
         }
-    }
-
-    private func spaceCount(_ app: ManagedApp) -> String {
-        app.spaces.count == 1 ? "1 space" : "\(app.spaces.count) spaces"
     }
 
     private func chooseApp() {

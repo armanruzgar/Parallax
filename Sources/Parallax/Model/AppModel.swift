@@ -11,10 +11,21 @@ struct PendingClaudeOpen: Identifiable {
     var space: Space
     var quitting: [String]
     var pids: Set<pid_t>
-    var pending: Int?
+    var pending = 0
+    /// Whether the changed chats were read. Otherwise some may turn out to need nothing.
+    var confirmed = true
     var firstSignIn = false
     var targetRunning = false
     var id: UUID { space.id }
+
+    var message: String {
+        let names = quitting.joined(separator: ", ")
+        if firstSignIn {
+            return "\(space.name) isn't signed in. While another Claude window is open, the sign-in link opens there instead, so Claude will close in \(names) first."
+                + (pending > 0 && !targetRunning ? " Chats that changed in your other spaces are carried over before it opens." : "")
+        }
+        return "\(countText(pending, "chat")) \(confirmed ? "changed" : "may have changed") in your other spaces. Claude will be closed in \(names) so their files can be updated safely. Finish any reply in progress first. Replaced copies are backed up."
+    }
 }
 
 enum ClaudeOpenChoice: Equatable { case ask, quit(Set<pid_t>), withoutQuitting }
@@ -92,7 +103,8 @@ final class AppModel {
     }
     @ObservationIgnored private var signInTasks: [UUID: Task<ProviderStatus, Error>] = [:]
     @ObservationIgnored private var syncTask: Task<(ClaudeChats.SyncResult, ChatSyncCache), Never>?
-    @ObservationIgnored private var reportedSyncIssues: Set<String> = []
+    /// Spaces whose user was already told to open the Code tab.
+    @ObservationIgnored private var codeTabHints: Set<UUID> = []
     @ObservationIgnored private var terminationReplied = false
     @ObservationIgnored private var reloadGeneration = 0
     @ObservationIgnored private var cleanupBlockers: [String: (Date, [String])] = [:]
@@ -639,25 +651,37 @@ final class AppModel {
         refreshRunning()
         let folders = claudeSpaces.map { ClaudeChats.folders(for: $0.space) }
         let destination = ClaudeChats.folders(for: target.space)
-        let initial = chatSyncCache
-        let (signedIn, pending, folderProblem): (Bool, Int, String?) = await Task.detached {
+        // Before asking to quit anything, make sure there is something to bring in.
+        let confirming = !claudeBlockers(writingInto: target.space).isEmpty
+        let saved = chatSyncCache
+        let cacheURL = chatSyncCacheURL
+        let (signedIn, needsCodeTab, pending, folderProblem, initial): (Bool, Bool, ClaudeChats.Pending, String?, ChatSyncCache) = await Task.detached {
             let hasChats = !ClaudeChats.namespaces(in: destination).isEmpty
             let signedIn = ClaudeChats.hasSignIn(destination) ?? hasChats
-            guard hasChats, folders.count > 1 else { return (signedIn, 0, nil) }
-            do { return (signedIn, try ClaudeChats.pendingChatCount(to: destination, spaces: folders, cache: initial, otherSpacesOnly: true), nil) }
-            catch { return (signedIn, 0, signedIn ? error.localizedDescription : nil) }
+            guard hasChats, folders.count > 1 else {
+                return (signedIn, !hasChats && !ClaudeChats.scan(folders).isEmpty, .init(), nil, saved)
+            }
+            var cache = saved
+            do {
+                let pending = try ClaudeChats.pending(to: destination, spaces: folders, cache: &cache, confirming: confirming)
+                if cache != saved { cache.save(to: cacheURL) }
+                return (signedIn, false, pending, nil, cache)
+            } catch { return (signedIn, false, .init(), signedIn ? error.localizedDescription : nil, saved) }
         }.value
+        chatSyncCache = initial
         guard !terminationRequested else { return }
         refreshRunning()
         let writers = claudeBlockers(writingInto: target.space)
         let blockers = signedIn ? writers : otherClaudeInstances(except: spaceID)
         let pids = Set(blockers.map { $0.instance.processIdentifier })
-        let step = Self.claudeOpenStep(choice: choice, signedIn: signedIn, pending: pending, folderProblem: folderProblem,
+        // Sidebar groups alone aren't worth quitting Claude for. They come along the next time.
+        let work = pending.chats == 0 && writers.isEmpty ? pending.grouped : pending.chats
+        let step = Self.claudeOpenStep(choice: choice, signedIn: signedIn, pending: work, folderProblem: folderProblem,
                                       targetRunning: running[spaceID] != nil,
                                       blockerPIDs: Set(writers.map { $0.instance.processIdentifier }), otherPIDs: pids)
         if case .ask(let firstSignIn) = step {
-            pendingClaudeOpen = PendingClaudeOpen(space: target.space, quitting: blockers.map(\.name), pids: pids,
-                                                  pending: pending, firstSignIn: firstSignIn, targetRunning: running[spaceID] != nil)
+            pendingClaudeOpen = PendingClaudeOpen(space: target.space, quitting: blockers.map(\.name), pids: pids, pending: pending.chats,
+                                                  confirmed: pending.confirmed, firstSignIn: firstSignIn, targetRunning: running[spaceID] != nil)
             return
         }
         if step == .quitThenLaunch || step == .sync(quitFirst: true) {
@@ -681,7 +705,7 @@ final class AppModel {
             refreshRunning()
             let remaining = claudeBlockers(writingInto: target.space)
             guard remaining.isEmpty else { report("Quit Claude in \(remaining.map(\.name).joined(separator: ", ")), then try again."); return }
-            syncProgress = .init(total: pending)
+            syncProgress = .init(total: work)
             syncsStarted += 1
             let generation = syncsStarted
             let reportProgress: @Sendable (Int, Int) -> Void = { [weak self] done, total in
@@ -691,7 +715,6 @@ final class AppModel {
                 }
             }
             let backups = backupsURL
-            let cacheURL = chatSyncCacheURL
             let sync = syncChats
             let task = Task.detached {
                 var cache = initial
@@ -705,8 +728,7 @@ final class AppModel {
             syncProgress = nil
             lastSync = (now(), result)
             guard !terminationRequested else { return }
-            report(result.summary(excluding: reportedSyncIssues))
-            reportedSyncIssues.formUnion(result.issues)
+            reportCarryOver(result, to: spaceID, complete: !result.stopped)
             if result.stopped {
                 report("Stopped after \(result.checked) of \(result.total) chats. The rest carry over the next time you open \(target.space.name).")
             }
@@ -717,13 +739,29 @@ final class AppModel {
             }
         } else {
             report(folderProblem)
-            if !signedIn, folders.count > 1, target.space.lastOpened == nil {
-                report("After you sign in, open the Code tab once, then open this space again here to bring in chats from your other spaces.")
+            if !pending.issues.isEmpty {
+                var last = lastSync ?? (now(), ClaudeChats.SyncResult())
+                last.result.issues += pending.issues.filter { !last.result.issues.contains($0) }
+                lastSync = last
+                reportCarryOver(.init(issues: pending.issues), to: spaceID, complete: false)
+            }
+            if needsCodeTab, codeTabHints.insert(spaceID).inserted {
+                report("\(signedIn ? "Open" : "After you sign in, open") the Code tab once in \(target.space.name), then open this space again here to bring in chats from your other spaces.")
             }
         }
         do { try await launch(target.space, in: target.app) }
         catch { report(error.localizedDescription) }
         if case .sync = step { await reloadChats() }
+    }
+
+    /// Alerts about what's new. A problem that was reported before only stays listed under Last carry-over.
+    private func reportCarryOver(_ result: ClaudeChats.SyncResult, to spaceID: UUID, complete: Bool) {
+        report(result.summary(excluding: Set(chatSyncCache.reported.values.joined())))
+        let key = spaceID.uuidString
+        // Only a complete carry-over shows which earlier problems are gone.
+        let earlier = complete ? [] : chatSyncCache.reported[key] ?? []
+        chatSyncCache.reported[key] = earlier + result.issues.filter { !earlier.contains($0) }
+        chatSyncCache.save(to: chatSyncCacheURL)
     }
 
     func stopSync() { syncTask?.cancel() }

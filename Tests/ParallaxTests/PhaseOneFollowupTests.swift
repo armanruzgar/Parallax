@@ -70,9 +70,9 @@ final class PhaseOneFollowupTests: ChatFixture {
         let result = ClaudeChats.syncAll(to: b, spaces: [a, b], backups: blockedBackups, cache: &cache)
         XCTAssertEqual(result.issues.count, 1)
         XCTAssertNotNil(cache.failed[ChatSyncCache.key(b.spaceID, chatID)])
-        XCTAssertEqual(try ClaudeChats.pendingChatCount(to: b, spaces: [a, b], cache: cache, otherSpacesOnly: true), 0)
+        XCTAssertEqual(try pending(b, [a, b], &cache).chats, 0)
         try append("three", to: native(a))
-        XCTAssertEqual(try ClaudeChats.pendingChatCount(to: b, spaces: [a, b], cache: cache, otherSpacesOnly: true), 1)
+        XCTAssertEqual(try pending(b, [a, b], &cache).chats, 1)
     }
 
     func testMissingOrUnreadableTargetDropsTranscriptCoupledKeys() throws {

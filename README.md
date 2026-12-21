@@ -55,7 +55,8 @@ A space is a separate copy of an app with its own sign-in and data. Open as many
 - **Signed out:** a space whose sign-in ended still gets your chats when you open it. Sign back in with the same account and they're there.
 - **Deleted chats:** delete a chat in one space and it's deleted in your other spaces too, the next time each one opens through Parallax. A chat that was used again after you deleted it is kept.
 - **Sidebar order:** every chat keeps the newest time Claude's sidebar sorts by (its last turn, or its last activity before Claude recorded turns), so the list is in the same order in every space.
-- **Sidebar groups:** Claude keeps each account's groups, sections, pins and folder order itself, so make a group once in each space, with the same name. When Parallax carries chats into a space, a chat that has no group there joins the group with the same name it's in, in the space you used most recently that has the chat. Taking a chat out of a group, or moving it to another group, stays in the space where you did it.
+- **Sidebar groups:** Claude keeps each account's groups, sections, pins and folder order itself, so make a group once in each space, with the same name. When you open a space, a chat that has no group there joins the group with the same name it's in, in the space you used most recently that has the chat. If only groups changed and the space is already open, Parallax doesn't close it for that; they come along the next time. Taking a chat out of a group, or moving it to another group, stays in the space where you did it, and Parallax doesn't put it back.
+- **After deleting or archiving:** Parallax tells you how many chats it deleted or archived to match your other spaces.
 - **Archived chats:** archiving works the same way: archive a chat in one space and it's archived in your other spaces the next time each one opens through Parallax, unless it was used again after you archived it. Unarchiving stays in the space where you did it.
 
 **Codex.** Codex can switch accounts inside the app, so Parallax keeps one chat history for all Codex accounts. This is on by default for a newly added Codex app. Codex opens with all your chats in `~/.codex`; when an account runs out, switch accounts inside Codex and keep going in the same chat. Turn **One chat history for all Codex accounts** off on the Codex app page to give each account its own Codex window instead; chats then stay with the account that started them.
@@ -67,13 +68,15 @@ A space is a separate copy of an app with its own sign-in and data. Open as many
   <img alt="Chats being carried over, with progress and a Stop button" src="docs/images/sync-light.png">
 </picture>
 
-- When you open a Claude space, Parallax first checks the other spaces using file details only, which is safe while Claude runs.
+- When you open a Claude space, Parallax first checks the other spaces without changing anything, which is safe while Claude runs.
   - Nothing new: the space opens, or comes to the front, right away.
   - New messages elsewhere: Parallax copies only the chats that changed, then opens the space.
-  - The space is already open: Parallax asks before closing it to update.
+  - The space is already open: Parallax makes sure there is something to bring in, then asks before closing it to update.
+  - The space has no Code chats of its own yet: Parallax tells you to open the Code tab there once, because Claude creates the folder for them.
 - Only Claude in the space you open, and any Claude using that space's folders, is closed. Your other accounts keep running.
 - Copying shows progress and can be stopped. It stops between chats, so a chat is never left half-copied.
 - Anything that would be replaced or deleted is backed up first. Parallax only deletes or archives a chat you deleted or archived in another space.
+- A chat that can't be carried over raises an alert once, also after a restart. It stays listed under **Last carry-over** on the Claude page until it's solved.
 - A chat continued separately in two accounts is reported and left alone. **Continue Here** replaces it with the most recent copy after saving a backup.
 - After you install a new version of Parallax, the first open of each Claude space checks every chat once. That can take a minute with a very large history; after that, opens take about a second.
 

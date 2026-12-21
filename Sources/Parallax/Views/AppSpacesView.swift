@@ -34,9 +34,12 @@ struct AppSpacesView: View {
                     .background(.background.secondary, in: RoundedRectangle(cornerRadius: 12))
                     if let last = model.lastSync {
                         TimelineView(.everyMinute) { context in
-                            DisclosureGroup("Last carry-over \(relativeTime(last.date, now: context.date)): \(last.result.transferred) chats carried, \(last.result.issues.count) issues") {
-                                ForEach(Array(last.result.issues.enumerated()), id: \.offset) { _, text in
-                                    Text(text).textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading)
+                            let line = "Last carry-over \(relativeTime(last.date, now: context.date)): \(last.result.overview)"
+                            if last.result.issues.isEmpty { Text(line) } else {
+                                DisclosureGroup(line) {
+                                    ForEach(Array(last.result.issues.enumerated()), id: \.offset) { _, text in
+                                        Text(text).textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading)
+                                    }
                                 }
                             }
                         }
@@ -129,8 +132,8 @@ struct AppSpacesView: View {
             Button("Use \(kind.label)") { changeKind(kind, app: app) }
         } message: { kind in
             Text(app.kind == .claude
-                 ? "Its \(app.spaces.count) \(app.spaces.count == 1 ? "space" : "spaces") will leave the Chats page, stop carrying chats and open without their own Claude Code settings folder until you switch back. Sign-ins and chats stay in their folders."
-                 : "Its \(app.spaces.count) \(app.spaces.count == 1 ? "space" : "spaces") will open with \(kind.label) settings. Their data folders stay where they are; switch back to undo.")
+                 ? "Its \(countText(app.spaces.count, "space")) will leave the Chats page, stop carrying chats and open without their own Claude Code settings folder until you switch back. Sign-ins and chats stay in their folders."
+                 : "Its \(countText(app.spaces.count, "space")) will open with \(kind.label) settings. Their data folders stay where they are; switch back to undo.")
         }
     }
 
@@ -230,7 +233,7 @@ struct AppSpacesView: View {
             let name = (bundle?.object(forInfoDictionaryKey: "CFBundleDisplayName") as? String)
                 ?? (bundle?.object(forInfoDictionaryKey: "CFBundleName") as? String) ?? url.deletingPathExtension().lastPathComponent
             let alert = NSAlert()
-            alert.messageText = "\(name) is a different app than \(app.name). \(app.spaces.count) \(app.spaces.count == 1 ? "space" : "spaces") will open with it instead."
+            alert.messageText = "\(name) is a different app than \(app.name). \(countText(app.spaces.count, "space")) will open with it instead."
             alert.addButton(withTitle: "Use It Anyway")
             alert.addButton(withTitle: "Cancel")
             guard alert.runModal() == .alertFirstButtonReturn else { return }
