@@ -67,6 +67,10 @@ struct ManagedApp: Codable, Identifiable, Hashable, Sendable {
     /// Codex only: open every account with the one main history in ~/.codex.
     var sharedCodexHistory = false
     var spaces: [Space] = []
+
+    var includesNormalClaude: Bool { spaces.contains(where: \.isNormalClaude) }
+    /// Other builds of Claude keep their data in folders of their own.
+    var canIncludeNormalClaude: Bool { kind == .claude && bundleID?.lowercased() == "com.anthropic.claudefordesktop" }
 }
 
 // New stored properties must be Optional (or decoded with decodeIfPresent): an undecodable state.json hides every space.
@@ -83,6 +87,16 @@ struct Space: Codable, Identifiable, Hashable, Sendable {
     /// Pass Parallax's own environment through instead of a minimal one.
     var inheritEnvironment = false
     var lastOpened: Date?
+    /// Set for the Claude app as it opens without Parallax. `folder` is then Claude's own, and Parallax only carries chats there.
+    var normal: Bool?
+
+    var isNormalClaude: Bool { normal == true }
+
+    /// There's only one, and it keeps its ID when it's taken out and added again, so its backups stay its own.
+    static func normalClaude(home: String = NSHomeDirectory()) -> Space {
+        Space(id: UUID(uuidString: "C1A0DE00-0000-4000-8000-000000000001")!, name: "Normal Claude",
+              folder: home + "/Library/Application Support/Claude", normal: true)
+    }
 }
 
 enum Provider: String, Codable, CaseIterable, Sendable {

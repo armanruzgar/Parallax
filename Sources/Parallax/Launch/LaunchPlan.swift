@@ -48,13 +48,15 @@ enum LaunchPlanner {
         return problems
     }
 
-    /// Builds the launch for a space. Pass `space: nil` to open the shared Codex history.
+    /// Builds the launch for a space. Pass `space: nil` to open the app with its own folders.
     static func plan(
         app: ManagedApp,
         space: Space?,
         parentEnvironment: [String: String] = ProcessInfo.processInfo.environment,
         home: String = NSHomeDirectory()
     ) throws -> LaunchPlan {
+        // The normal Claude app opens the way it does without Parallax. Setting its folders would lose its sign-in.
+        let space = space?.isNormalClaude == true ? nil : space
         if let space, let problem = pathProblems(app: app, space: space, home: home).first {
             throw LaunchError.invalidSetting(problem)
         }
@@ -163,6 +165,7 @@ enum LaunchPlanner {
 
     /// The data folder a running instance of this space would be using, for matching processes.
     static func isolationMarker(app: ManagedApp, space: Space) -> String? {
+        if space.isNormalClaude { return space.folder }
         guard let words = try? LaunchText.words(space.arguments) else { return nil }
         let root = URL(fileURLWithPath: space.folder, isDirectory: true)
         let value: String

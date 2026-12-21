@@ -46,7 +46,7 @@ struct StorageView: View {
                         }
                         ForEach(app.spaces.sorted { (model.storage[$0.id]?.total ?? 0) > (model.storage[$1.id]?.total ?? 0) }) { space in
                             SpaceStorageRow(space: space, storage: model.storage[space.id], running: model.running[space.id] != nil,
-                                            removeVM: app.kind == .claude ? { removingVM = space } : nil)
+                                            removeVM: app.kind == .claude && !space.isNormalClaude ? { removingVM = space } : nil)
                         }
                     }
                 }

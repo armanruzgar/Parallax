@@ -86,18 +86,22 @@ enum Launcher {
     /// Matches running instances back to spaces by the data folder in their arguments.
     static func discoverRunningSpaces(apps: [ManagedApp]) -> [UUID: NSRunningApplication] {
         var found: [UUID: NSRunningApplication] = [:]
-        for app in apps where app.kind != .other {
-            let markers = app.spaces.compactMap { space in
-                LaunchPlanner.isolationMarker(app: app, space: space).map { (space.id, normalized($0)) }
-            }
-            guard !markers.isEmpty else { continue }
+        for app in apps where app.kind != .other && !app.spaces.isEmpty {
             for running in runningInstances(of: app) {
                 guard let arguments = ProcessArguments.arguments(of: running.processIdentifier) else { continue }
-                let folders = folderArguments(arguments, kind: app.kind).map(normalized)
-                for match in markers where folders.contains(match.1) { found[match.0] = running }
+                for id in spaces(of: app, using: arguments) { found[id] = running }
             }
         }
         return found
+    }
+
+    /// The spaces an instance with these arguments belongs to. Without a data folder, it's the normal Claude app.
+    static func spaces(of app: ManagedApp, using arguments: [String]) -> [UUID] {
+        let folder = folderArguments(arguments, kind: app.kind).first.map(normalized)
+        return app.spaces.filter { space in
+            guard let folder else { return space.isNormalClaude }
+            return LaunchPlanner.isolationMarker(app: app, space: space).map(normalized) == folder
+        }.map(\.id)
     }
 
     static func folderArguments(_ arguments: [String], kind: AppKind) -> [String] {

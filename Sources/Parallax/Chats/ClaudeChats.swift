@@ -218,6 +218,7 @@ struct ChatTransfer: Sendable {
     var lastActivityAt: Double = 0
     var sidebarOrderAt: Double = 0
     var targetConfig: URL
+    var intoNormalClaude = false
     var approvals: ChatApprovals
     var promoteTranscript = false
     var lineage = ChatLineage()
@@ -263,6 +264,7 @@ enum ChatError: LocalizedError {
     case continuedSeparately(String)
     case versionGone
     case chatGone
+    case openInTerminal
 
     var errorDescription: String? {
         switch self {
@@ -276,6 +278,7 @@ enum ChatError: LocalizedError {
         case .continuedSeparately(let space): "This chat was continued separately in another account, so \(space)'s copy was left unchanged. Use Continue Here on the Chats page to choose which version to keep."
         case .versionGone: "The version you chose is no longer there. Choose Continue Here again to see the ones that are."
         case .chatGone: "This chat is no longer in any Claude space. It may have been deleted or archived in Claude."
+        case .openInTerminal: "This chat is open in Claude Code in a terminal. It can be carried over once you exit it there."
         }
     }
 }
@@ -329,6 +332,11 @@ enum ClaudeChats {
         var total = 0
         var stopped = false
 
+        /// Whether it changed something, or found a problem that isn't among the ones already `known`.
+        func isNews(besides known: [String]) -> Bool {
+            transferred + deleted + archived + grouped > 0 || !Set(known).isSuperset(of: issues)
+        }
+
         var summary: String? { summary() }
 
         /// An alert about problems the user hasn't seen, and about chats taken away to match another space.
@@ -375,12 +383,23 @@ enum ClaudeChats {
         var root: URL
         var config: URL
         var userData: URL? = nil
+        /// These are Claude's own folders, and the user included them.
+        var isNormalClaude = false
 
         var sessions: URL { (userData ?? root.appendingPathComponent("UserData", isDirectory: true)).appendingPathComponent("claude-code-sessions", isDirectory: true) }
+
+        /// Never carry into Claude's own folders, even through a saved symlink override, unless the user included them.
+        func refuses(_ url: URL, home: String = NSHomeDirectory()) -> Bool { !isNormalClaude && isDefaultFolder(url, home: home) }
     }
 
     static func folders(for space: Space) -> SpaceFolders {
         let root = URL(fileURLWithPath: space.folder, isDirectory: true)
+        if space.isNormalClaude {
+            // Its data is in <home>/Library/Application Support/Claude, and Claude Code's in <home>/.claude.
+            let home = root.deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+            return SpaceFolders(spaceID: space.id, name: space.name, root: root, config: home.appendingPathComponent(".claude", isDirectory: true),
+                                userData: root, isNormalClaude: true)
+        }
         let custom = LaunchText.environment(space.environment).values["CLAUDE_CONFIG_DIR"]
         let config = custom.map { URL(fileURLWithPath: LaunchPlanner.expandTilde($0, home: NSHomeDirectory()), isDirectory: true) }
             ?? root.appendingPathComponent("UserData/ClaudeConfig", isDirectory: true)
@@ -447,10 +466,7 @@ enum ClaudeChats {
     /// The folder the signed-in account writes its chats to: the one with the most recent chat.
     static func primaryNamespace(in space: SpaceFolders) throws -> URL {
         var all = namespaces(in: space)
-        let config = space.sessions.deletingLastPathComponent().appendingPathComponent("config.json")
-        if let data = try? Data(contentsOf: config),
-           let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-           let accountID = object["lastKnownAccountUuid"] as? String, safeIdentifier(accountID) {
+        if let accountID = lastAccount(in: space), safeIdentifier(accountID) {
             let accounts = ((try? FileManager.default.contentsOfDirectory(at: space.sessions.resolvingSymlinksInPath(), includingPropertiesForKeys: [.isDirectoryKey])) ?? [])
                 .filter { (try? $0.resolvingSymlinksInPath().resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true }
             if let account = accounts.first(where: { $0.lastPathComponent == accountID }) ?? (accounts.count == 1 ? accounts.first : nil) {
@@ -807,6 +823,7 @@ enum ClaudeChats {
         let all = scan(spaces)
         let removals = deletedElsewhere(all, spaces: spaces, except: target.spaceID)
         for (chat, marker) in removals {
+            if Task.isCancelled { result.stopped = true; return result }
             for copy in chat.copies where copy.spaceID == target.spaceID {
                 do {
                     try delete(copy, in: target, marker: marker, backups: backups)
@@ -816,9 +833,10 @@ enum ClaudeChats {
         }
         var removed = Set(removals.map(\.chat.id))
         for (chat, at) in archivedElsewhere(all, spaces: spaces, except: target.spaceID) where !removed.contains(chat.id) {
+            if Task.isCancelled { result.stopped = true; return result }
             for copy in chat.copies where copy.spaceID == target.spaceID {
                 do {
-                    try archive(copy, at: at, backups: backups)
+                    try archive(copy, in: target, at: at, backups: backups)
                     result.archived += 1
                 } catch { result.issues.append(issue(error, chat: chat)) }
             }
@@ -951,7 +969,8 @@ enum ClaudeChats {
                     } catch ChatError.removedInTarget {
                         // Respect deliberate deletions and archives in this account.
                     } catch {
-                        cache.failed[key] = unchanged()
+                        // One that's open in a terminal is tried again, even if nothing changes until then.
+                        if case ChatError.openInTerminal = error {} else { cache.failed[key] = unchanged() }
                         result.issues.append(issue(error, chat: chat))
                     }
                 }
@@ -960,7 +979,7 @@ enum ClaudeChats {
             if batch.stopped { result.stopped = true; break }
         }
         if result.transferred > 0 { removeUnusedStaging(in: targetNamespace, space: target) }
-        if !result.stopped {
+        if !result.stopped, !Task.isCancelled {
             do { result.grouped = try carryGroups(to: target, namespace: targetNamespace, chats: chats, spaces: spaces, cache: &cache, backups: backups) }
             catch { result.issues.append("Chats couldn't be filed under their sidebar groups: \(error.localizedDescription)") }
         }
@@ -1048,7 +1067,7 @@ enum ClaudeChats {
 
     /// Deletes a copy the way Claude does, after saving it in the backups. The caller must quit its Claude first.
     static func delete(_ copy: ChatCopy, in space: SpaceFolders, marker source: URL, backups: URL, now: Date = Date()) throws {
-        guard !isDefaultFolder(copy.namespace) else {
+        guard !space.refuses(copy.namespace) else {
             throw LaunchError.invalidSetting("Chat carry-over can't write to Claude's default folders.")
         }
         let record = copy.namespace.appendingPathComponent(copy.sessionID + ".json")
@@ -1089,8 +1108,8 @@ enum ClaudeChats {
     }
 
     /// Archives a copy after saving its record. The caller must quit its Claude first.
-    static func archive(_ copy: ChatCopy, at: Double, backups: URL, now: Date = Date()) throws {
-        guard !isDefaultFolder(copy.namespace) else {
+    static func archive(_ copy: ChatCopy, in space: SpaceFolders, at: Double, backups: URL, now: Date = Date()) throws {
+        guard !space.refuses(copy.namespace) else {
             throw LaunchError.invalidSetting("Chat carry-over can't write to Claude's default folders.")
         }
         let record = copy.namespace.appendingPathComponent(copy.sessionID + ".json")
@@ -1253,6 +1272,7 @@ enum ClaudeChats {
             targetConfig: target.config, approvals: approvals
         )
         transfer.purpose = purpose
+        transfer.intoNormalClaude = target.isNormalClaude
         transfer.sourceRecord = sourceRecord
         transfer.titleCopy = chat.chosenTitle(source: source, destination: existing)
         transfer.marks = Array(Set(copies.flatMap(\.marks))).sorted()
@@ -1279,7 +1299,7 @@ enum ClaudeChats {
             let origins = holders.compactMap { id in
                 spaces.first { $0.spaceID == id }.map { (config: $0.config, folders: folders[id] ?? []) }
             }
-            transfer.files = sessionFiles(current: source.cliSessionID, earlier: earlier, from: origins, to: target.config,
+            transfer.files = sessionFiles(current: source.cliSessionID, earlier: earlier, from: origins, to: target,
                                           folders: folders[target.spaceID] ?? [], transcript: transcript)
         }
         guard let existing else {
@@ -1357,7 +1377,7 @@ enum ClaudeChats {
     /// The files of a chat's sessions that the destination lacks or has only the beginning of: the messages from before the
     /// chat was cleared or rewound, and every session's subagents, saved tool outputs and checkpoints.
     private static func sessionFiles(current: String, earlier: [String], from origins: [(config: URL, folders: [URL])],
-                                     to config: URL, folders: [URL], transcript: URL) -> [ChatFile] {
+                                     to space: SpaceFolders, folders: [URL], transcript: URL) -> [ChatFile] {
         var found: [URL: URL] = [:]
         func add(_ file: URL, _ target: URL) {
             if continues(file, found[target] ?? target) { found[target] = file }
@@ -1372,9 +1392,9 @@ enum ClaudeChats {
                 else { add(item, target.appendingPathComponent(name)) }
             }
         }
-        let projects = config.appendingPathComponent("projects").resolvingSymlinksInPath()
-        let checkpoints = config.resolvingSymlinksInPath().appendingPathComponent("file-history")
-        guard !isDefaultFolder(projects) else { return [] }
+        let projects = space.config.appendingPathComponent("projects").resolvingSymlinksInPath()
+        let checkpoints = space.config.resolvingSymlinksInPath().appendingPathComponent("file-history")
+        guard !space.refuses(projects) else { return [] }
         for origin in origins {
             for session in [current] + earlier {
                 for file in nativeTranscripts(cliSessionID: session, in: origin.folders) {
@@ -1417,7 +1437,7 @@ enum ClaudeChats {
     /// A file that can't be copied never stops the chat.
     private static func copy(_ file: ChatFile) {
         let manager = FileManager.default
-        guard !isDefaultFolder(file.target), continues(file.source, file.target) else { return }
+        guard continues(file.source, file.target) else { return }
         let folder = file.target.deletingLastPathComponent()
         let temporary = folder.appendingPathComponent(".\(UUID().uuidString).tmp")
         try? manager.createDirectory(at: folder, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
@@ -1576,7 +1596,20 @@ enum ClaudeChats {
         return raw
     }
 
-    /// Never carry into Claude's default profile, even through a saved symlink override.
+    /// The sessions Claude Code has open outside the Claude app, such as in a terminal. It keeps a file for each running process.
+    static func terminalSessions(in config: URL) -> Set<String> {
+        let folder = config.appendingPathComponent("sessions")
+        var open: Set<String> = []
+        for name in (try? FileManager.default.contentsOfDirectory(atPath: folder.path)) ?? [] {
+            guard name.hasSuffix(".json"), let pid = pid_t(name.dropLast(5)), pid > 0, kill(pid, 0) == 0 || errno == EPERM,
+                  let session = jsonFile(folder.appendingPathComponent(name)), session["hostSessionId"] == nil,
+                  let id = session["sessionId"] as? String else { continue }
+            open.insert(id)
+        }
+        return open
+    }
+
+    /// Whether `url` is in the folders Claude uses when it opens without Parallax.
     static func isDefaultFolder(_ url: URL, home: String = NSHomeDirectory()) -> Bool {
         let path = AppModel.resolvedPath(url.path)
         let home = AppModel.resolvedPath(home)
@@ -1590,7 +1623,8 @@ enum ClaudeChats {
     /// Writes only the target account. The caller must quit its Claude before applying.
     static func apply(_ transfer: ChatTransfer, backups: URL, now: Date = Date()) throws {
         guard transfer.kind != .upToDate else { return }
-        guard !isDefaultFolder(transfer.targetNamespace), !isDefaultFolder(transfer.targetConfig) else {
+        func refused(_ url: URL) -> Bool { !transfer.intoNormalClaude && isDefaultFolder(url) }
+        guard !refused(transfer.targetNamespace), !refused(transfer.targetConfig) else {
             throw LaunchError.invalidSetting("Chat carry-over can't write to Claude's default folders.")
         }
         guard safeIdentifier(transfer.source.sessionID), safeIdentifier(transfer.source.cliSessionID),
@@ -1677,9 +1711,10 @@ enum ClaudeChats {
             transcriptBytes = nil
         }
         if let transcriptURL {
-            guard !isDefaultFolder(transcriptURL) else {
+            guard !refused(transcriptURL) else {
                 throw LaunchError.invalidSetting("Chat carry-over can't write to Claude's default folders.")
             }
+            guard !terminalSessions(in: transfer.targetConfig).contains(source.cliSessionID) else { throw ChatError.openInTerminal }
             guard fileType(transcriptURL) == nil || fileType(transcriptURL) == S_IFREG else { throw ChatError.unsupported }
             if !transfer.approvals.trusted {
                 for folder in [transcriptURL.deletingLastPathComponent(), transfer.targetNamespace.appendingPathComponent("imported-staging")] {
@@ -1712,7 +1747,7 @@ enum ClaudeChats {
                                         attributes: [.posixPermissions: 0o700])
             try writeAtomically(transcriptBytes, to: transcriptURL, cloning: transfer.cloneSources)
         }
-        transfer.files.forEach(copy)
+        for file in transfer.files where !refused(file.target) { copy(file) }
         // Claude cleans up old message files, so what the user brings back counts as used now.
         if transfer.purpose == .restore, let transcriptURL { try? manager.setAttributes([.modificationDate: now], ofItemAtPath: transcriptURL.path) }
         if transfer.purpose != .carryOver {
@@ -1847,6 +1882,13 @@ enum ClaudeChats {
         space.sessions.deletingLastPathComponent().appendingPathComponent("claude_desktop_config.json")
     }
 
+    /// The account Claude was last signed in to there.
+    static func lastAccount(in space: SpaceFolders) -> String? {
+        let config = space.sessions.deletingLastPathComponent().appendingPathComponent("config.json")
+        guard let data = try? Data(contentsOf: config) else { return nil }
+        return (try? JSONSerialization.jsonObject(with: data) as? [String: Any])?["lastKnownAccountUuid"] as? String
+    }
+
     private static func jsonFile(_ url: URL) -> [String: Any]? {
         guard fileType(url) == S_IFREG, let data = try? Data(contentsOf: url) else { return nil }
         return try? JSONSerialization.jsonObject(with: data) as? [String: Any]
@@ -1932,7 +1974,7 @@ enum ClaudeChats {
             filed[cacheKey] = group.id
         }
         guard !filed.isEmpty, let backups else { return filed.count }
-        guard !isDefaultFolder(url) else { throw LaunchError.invalidSetting("Chat carry-over can't write to Claude's default folders.") }
+        guard !target.refuses(url) else { throw LaunchError.invalidSetting("Chat carry-over can't write to Claude's default folders.") }
         own["groups"] = listed
         own["assignments"] = assignments
         own["order"] = order

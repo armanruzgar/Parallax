@@ -32,6 +32,7 @@ struct AppSpacesView: View {
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .padding(16)
                     .background(.background.secondary, in: RoundedRectangle(cornerRadius: 12))
+                    if app.canIncludeNormalClaude || app.includesNormalClaude { normalClaude(app) }
                     if let last = model.lastSync {
                         TimelineView(.everyMinute) { context in
                             let line = "Last carry-over \(relativeTime(last.date, now: context.date)): \(last.result.overview)"
@@ -46,7 +47,7 @@ struct AppSpacesView: View {
                     }
                     if !model.claudeOutsideSpaces.isEmpty {
                         HStack(spacing: 12) {
-                            Text("Claude is also open without a space, so it shows Claude's default account. This happens after Claude updates itself or the Mac restarts. Its chats aren't carried over.")
+                            Text("Claude is also open without a space, so it shows Claude's default account. This happens after Claude updates itself or the Mac restarts. Its chats aren't carried over unless you include the normal Claude app.")
                                 .font(.callout)
                                 .fixedSize(horizontal: false, vertical: true)
                             Spacer()
@@ -172,6 +173,31 @@ struct AppSpacesView: View {
         .background(.background.secondary, in: RoundedRectangle(cornerRadius: 12))
     }
 
+    private func normalClaude(_ app: ManagedApp) -> some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Toggle(isOn: Binding(get: { app.includesNormalClaude }, set: { model.includeNormalClaude($0, in: app.id) })) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Include the normal Claude app").font(.headline)
+                    Text("The Claude you open without Parallax, such as from the Dock, gets your latest Code chats too, and its own chats come with you to your spaces. Chats you delete or archive in one are deleted or archived in the other. Parallax updates it while it's closed, and keeps running for that when you close this window. This changes files in ~/Library/Application Support/Claude and ~/.claude. Replaced copies are backed up.")
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+            .toggleStyle(.switch)
+            if model.updatingNormalClaude {
+                HStack(spacing: 8) {
+                    ProgressView().controlSize(.small)
+                    Text("Updating its chats…").font(.callout)
+                }
+            } else if app.spaces.contains(where: { $0.isNormalClaude && model.running[$0.id] != nil }) {
+                Text("It's open now. It gets what's new after you quit it.").font(.callout)
+            }
+        }
+        .padding(16)
+        .background(.background.secondary, in: RoundedRectangle(cornerRadius: 12))
+    }
+
     private func spaces(_ app: ManagedApp) -> some View {
         VStack(alignment: .leading, spacing: 8) {
             Text("Spaces").font(.title3.weight(.semibold))
@@ -254,6 +280,9 @@ private struct SpaceRow: View {
 
     private var isRunning: Bool { model.running[space.id] != nil }
     private var sharedCodex: Bool { app.kind == .codex && app.sharedCodexHistory }
+    private var withoutEmail: String {
+        space.isNormalClaude ? "The Claude you open without Parallax" : app.kind == .claude ? "Not signed in yet" : "No account email set"
+    }
 
     var body: some View {
         HStack(spacing: 12) {
@@ -261,7 +290,7 @@ private struct SpaceRow: View {
             let email = model.email(for: space)
             VStack(alignment: .leading, spacing: 2) {
                 Text(space.name).font(.body.weight(.medium))
-                Text(email.isEmpty ? (app.kind == .claude ? "Not signed in yet" : "No account email set") : email)
+                Text(email.isEmpty ? withoutEmail : email)
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
@@ -283,13 +312,15 @@ private struct SpaceRow: View {
                     .accessibilityLabel("Open \(space.name)")
             }
             Menu {
-                Button("Edit…", action: edit).accessibilityLabel("Edit \(space.name)")
+                if !space.isNormalClaude { Button("Edit…", action: edit).accessibilityLabel("Edit \(space.name)") }
                 Button("Show Data Folder in Finder") {
                     NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: space.folder)])
                 }
                 .accessibilityLabel("Show data folder for \(space.name)")
-                Divider()
-                Button("Delete…", role: .destructive, action: delete).accessibilityLabel("Delete \(space.name)")
+                if !space.isNormalClaude {
+                    Divider()
+                    Button("Delete…", role: .destructive, action: delete).accessibilityLabel("Delete \(space.name)")
+                }
             } label: {
                 Image(systemName: "ellipsis.circle")
             }

@@ -90,7 +90,7 @@ final class AppModel {
     @ObservationIgnored var hooks: AppHooks
     @ObservationIgnored var usagePageVisible = false
     @ObservationIgnored private var signOutStrikes: Set<UUID> = []
-    @ObservationIgnored var readDetectedEmail: @Sendable (URL) -> String? = { ClaudeProvider.signedInEmail(configFolder: $0) }
+    @ObservationIgnored var readDetectedEmail: @Sendable (ClaudeChats.SpaceFolders) -> String? = { ClaudeProvider.signedInEmail(in: $0) }
     @ObservationIgnored private var emailTask: Task<Void, Never>?
     @ObservationIgnored private var emailGeneration = 0
     @ObservationIgnored private var removingAccounts: Set<UUID> = []
@@ -104,6 +104,9 @@ final class AppModel {
     }
     @ObservationIgnored private var signInTasks: [UUID: Task<ProviderStatus, Error>] = [:]
     @ObservationIgnored private var syncTask: Task<(ClaudeChats.SyncResult, ChatSyncCache), Never>?
+    /// The carry-over into the normal Claude app, which goes on while the user does other things.
+    private var normalClaudeSync: Task<Void, Never>?
+    @ObservationIgnored private var openClaudes: Set<pid_t> = []
     /// Spaces whose user was already told to open the Code tab.
     @ObservationIgnored private var codeTabHints: Set<UUID> = []
     @ObservationIgnored private var terminationReplied = false
@@ -283,9 +286,11 @@ final class AppModel {
             }
         })
         refreshTimer = Timer.scheduledTimer(withTimeInterval: 300, repeats: true) { [weak self] _ in
+            Task { @MainActor in await self?.updateNormalClaude(periodic: true) }
             Task { @MainActor in await self?.refreshAllAccounts(onlyIfStale: true) }
         }
         refreshRunning()
+        Task { await updateNormalClaude(periodic: true) }
         Task { await refreshAllAccounts(onlyIfStale: true) }
         cleanUpLeftovers()
         cleanupTimer = Timer.scheduledTimer(withTimeInterval: 6 * 3600, repeats: true) { [weak self] _ in
@@ -321,7 +326,8 @@ final class AppModel {
     @discardableResult
     func cleanUpLeftovers() -> Task<Int64, Never> {
         let backups = backupsURL, now = now()
-        let folders = apps.filter { $0.kind == .claude }.flatMap(\.spaces).map { ClaudeChats.folders(for: $0) }
+        // The normal Claude app looks after its own folders.
+        let folders = claudeSpaces.map(\.space).filter { !$0.isNormalClaude }.map { ClaudeChats.folders(for: $0) }
         let userData = folders.map { $0.sessions.deletingLastPathComponent() }
         let configs = folders.map(\.config)
         let closed: @Sendable (URL) async -> Bool = { [weak self] folder in
@@ -533,6 +539,7 @@ final class AppModel {
         }
         claudeOutsideSpaces = Array(Set(apps.filter { $0.kind == .claude }
             .flatMap { instancesOutsideSpaces(of: $0).map(\.processIdentifier) })).sorted()
+        followClaude()
     }
 
     func instancesOutsideSpaces(of app: ManagedApp) -> [NSRunningApplication] {
@@ -649,6 +656,7 @@ final class AppModel {
         catch { report(error.localizedDescription); return }
         syncingClaudeChats = true
         defer { finishClaudeWork() }
+        await stopUpdatingNormalClaude()
         refreshRunning()
         let folders = claudeSpaces.map { ClaudeChats.folders(for: $0.space) }
         let destination = ClaudeChats.folders(for: target.space)
@@ -767,22 +775,103 @@ final class AppModel {
 
     func stopSync() { syncTask?.cancel() }
 
+    // MARK: The normal Claude app
+
+    /// The Claude the user opens without Parallax, if they included it.
+    var normalClaude: Space? { claudeSpaces.first { $0.space.isNormalClaude }?.space }
+    var updatingNormalClaude: Bool { normalClaudeSync != nil }
+
+    /// Adds the normal Claude app as a space, or takes it out again. Its files stay the way they are.
+    func includeNormalClaude(_ included: Bool, in appID: UUID, home: String = NSHomeDirectory()) {
+        guard let index = apps.firstIndex(where: { $0.id == appID }), included != (normalClaude != nil) else { return }
+        if let space = normalClaude {
+            normalClaudeSync?.cancel()
+            running[space.id] = nil
+            openClaudes = []
+            apps[index].spaces.removeAll(where: \.isNormalClaude)
+        } else {
+            apps[index].spaces.append(.normalClaude(home: home))
+        }
+        save(backup: !included)
+        refreshRunning()
+        if included { Task { await updateNormalClaude(announcing: true) } }
+    }
+
+    /// Carries chats into the normal Claude app while it's closed, so they're there however the user opens it next.
+    func updateNormalClaude(announcing: Bool = false, periodic: Bool = false) async {
+        // The one that's running may have looked at a chat before its last messages were saved.
+        while let normalClaudeSync { await normalClaudeSync.value }
+        guard let space = normalClaude, !syncingClaudeChats, !terminationRequested else { return }
+        refreshRunning()
+        guard claudeBlockers(writingInto: space).isEmpty else { return }
+        let task = Task { await carryIntoNormalClaude(space, announcing: announcing, periodic: periodic) }
+        normalClaudeSync = task
+        await task.value
+    }
+
+    private func carryIntoNormalClaude(_ space: Space, announcing: Bool, periodic: Bool) async {
+        // The user may open that Claude any moment, and macOS slows down apps that have no window open.
+        let activity = ProcessInfo.processInfo.beginActivity(options: .userInitiatedAllowingIdleSystemSleep, reason: "Carrying over Claude chats")
+        defer { ProcessInfo.processInfo.endActivity(activity) }
+        let target = ClaudeChats.folders(for: space), folders = claudeSpaces.map { ClaudeChats.folders(for: $0.space) }
+        let (saved, cacheURL, backups, sync) = (chatSyncCache, chatSyncCacheURL, backupsURL, syncChats)
+        let work = Task.detached(priority: periodic ? .utility : .userInitiated) { [weak self] () -> (result: ClaudeChats.SyncResult?, cache: ChatSyncCache) in
+            var cache = saved
+            var result: ClaudeChats.SyncResult?
+            // There's usually something new after a Claude closes, and looking for it first would only take longer.
+            let pending = periodic ? try? ClaudeChats.pending(to: target, spaces: folders, cache: &cache, confirming: false) : nil
+            if !periodic || pending.map({ $0.chats + $0.grouped > 0 }) == true, !Task.isCancelled {
+                // macOS only says that an app opened once it's up, so look after each chat.
+                result = sync(target, folders, backups, &cache) { _, _ in Task { @MainActor in self?.followClaude() } }
+            }
+            if cache != saved { cache.save(to: cacheURL) }
+            return (result, cache)
+        }
+        let done = await withTaskCancellationHandler { await work.value } onCancel: { work.cancel() }
+        chatSyncCache = done.cache
+        normalClaudeSync = nil
+        if !syncingClaudeChats { finishClaudeWork() }
+        guard var result = done.result else { return }
+        if announcing || result.isNews(besides: chatSyncCache.reported[space.id.uuidString] ?? []) { lastSync = (now(), result) }
+        // This happens while the user does something else, so only what needs them raises an alert.
+        if !announcing { (result.transferred, result.deleted, result.archived) = (0, 0, 0) }
+        reportCarryOver(result, to: space.id, complete: !result.stopped)
+    }
+
+    /// What the user asks for goes first. The rest of the chats follow afterwards.
+    private func stopUpdatingNormalClaude() async {
+        normalClaudeSync?.cancel()
+        await normalClaudeSync?.value
+    }
+
+    /// Updates the normal Claude app when a Claude closes, and stops as soon as one opens that uses its folders.
+    private func followClaude() {
+        guard let space = normalClaude else { return }
+        let open = Set(allClaudeInstances().map { $0.instance.processIdentifier })
+        let closed = !openClaudes.isSubset(of: open)
+        openClaudes = open
+        if let normalClaudeSync, !claudeBlockers(writingInto: space).isEmpty { normalClaudeSync.cancel() }
+        if closed { Task { await updateNormalClaude() } }
+    }
+
     func quitRequested() -> Bool {
-        guard syncingClaudeChats || waitingForQuit || (terminationRequested && !terminationReplied) else { return false }
+        guard syncingClaudeChats || waitingForQuit || updatingNormalClaude || (terminationRequested && !terminationReplied) else { return false }
         terminationRequested = true
+        normalClaudeSync?.cancel()
         stopSync()
         stopWaitingForQuit()
         return true
     }
 
     private func finishClaudeWork() {
+        let finished = syncingClaudeChats
         syncingClaudeChats = false
         syncProgress = nil
         syncTask = nil
         if terminationRequested, !terminationReplied {
             terminationReplied = true
             hooks.replyToTermination()
-        }
+        } else if finished { Task { await updateNormalClaude() } }
     }
 
     func openSharedCodex(_ appID: UUID) async {
@@ -847,7 +936,7 @@ final class AppModel {
         let task = Task { @MainActor in
             while true {
                 let generation = emailGeneration
-                let folders = claudeSpaces.map { ($0.space.id, ClaudeChats.folders(for: $0.space).config) }
+                let folders = claudeSpaces.map { ($0.space.id, ClaudeChats.folders(for: $0.space)) }
                 let readEmail = readDetectedEmail
                 let detected = await Task.detached {
                     var result: [UUID: String] = [:]
@@ -1084,6 +1173,7 @@ final class AppModel {
         catch { report(error.localizedDescription); return }
         syncingClaudeChats = true
         defer { finishClaudeWork() }
+        await stopUpdatingNormalClaude()
         refreshRunning()
         let blockers = instancesBlocking(transfer)
         guard blockers.isEmpty else {

@@ -86,7 +86,7 @@ extension DetectedEmailTests {
         let config = folder.appendingPathComponent(".claude.json")
         try Data(#"{"oauthAccount":{"emailAddress":"old@example.com"}}"#.utf8).write(to: config)
         let gate = EmailReadGate()
-        model.readDetectedEmail = { gate.read($0) }
+        model.readDetectedEmail = { gate.read($0.config) }
         let first = Task { await model.refreshDetectedEmails() }
         await Task.detached { gate.waitStarted() }.value
         try Data(#"{"oauthAccount":{"emailAddress":"new@example.com"}}"#.utf8).write(to: config)

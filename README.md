@@ -51,6 +51,7 @@ A space is a separate copy of an app with its own sign-in and data. Open as many
 
 - **Carried over:** messages, including those from before you cleared or rewound a chat, the newest name you gave it, per-chat settings such as model, effort and memory turned off, sub-chats nested under their parent chat, forked chats, subagent conversations, saved tool outputs, the file checkpoints that rewinding restores, and chat approvals you already accepted.
 - **Kept per account:** sign-ins, regular claude.ai chats and artifacts, account policies, workspace trust, and tool grants. A new copy starts with the chat's settings; after that, each space keeps its own. For a chat in the same project, each space keeps its own permission mode and worktree.
+- **The normal Claude app:** the Claude you open without Parallax, such as from the Dock, only takes part once you turn on **Include the normal Claude app** on the Claude page. Then your chats are there too, however you open it, and its own chats come with you to your spaces. Parallax brings it up to date while it's closed: when you quit any Claude, every 5 minutes, and when Parallax starts. What's new while it's open shows up after you quit it and open it again. Parallax has to be running for this, so with this on, it keeps running when you close its window. Click its Dock icon to get the window back. To have it running after a restart too, add Parallax to your Login Items in System Settings.
 - **Continue a specific chat:** pick it on the Chats page and choose **Continue Here** next to the space you want. That also brings it back to a space where it was deleted.
 - **Signed out:** a space whose sign-in ended still gets your chats when you open it. Sign back in with the same account and they're there.
 - **Deleted chats:** delete a chat in one space and it's deleted in your other spaces too, the next time each one opens through Parallax. A chat that was used again after you deleted it is kept.
@@ -75,6 +76,8 @@ A space is a separate copy of an app with its own sign-in and data. Open as many
   - The space is already open: Parallax makes sure there is something to bring in, then asks before closing it to update.
   - The space has no Code chats of its own yet: Parallax tells you to open the Code tab there once, because Claude creates the folder for them.
 - Only Claude in the space you open, and any Claude using that space's folders, is closed. Your other accounts keep running.
+- The normal Claude app's folders, `~/Library/Application Support/Claude` and `~/.claude`, are never written to unless you include that app. Even then, Parallax only carries, archives and deletes chats there. It never cleans up its caches or moves its data to the Trash, and it stops as soon as you open that Claude.
+- Claude Code in the terminal uses `~/.claude` too, so once you include the normal Claude app, `claude --resume` also lists chats from your other spaces. A chat that's open in a terminal is left alone until you exit it there.
 - Copying shows progress and can be stopped. It stops between chats, so a chat is never left half-copied.
 - Anything that would be replaced or deleted is backed up first. Parallax only deletes or archives a chat you deleted or archived in another space.
 - A chat that can't be carried over raises an alert once, also after a restart. It stays listed under **Last carry-over** on the Claude page until it's solved.
@@ -98,7 +101,8 @@ cd Parallax
 1. Click **+** in the sidebar and choose an app, for example Claude or ChatGPT.
 2. Click **New Space** for each account, open it, and sign in inside the app.
 3. For Claude, open the Code tab once in each new space, then open the space again through Parallax to bring in your chats.
-4. Click **Track Usage** next to a space (Claude spaces know which account they're signed in to) and sign in to that account once more, or add accounts on the Usage page.
+4. If you also open Claude without Parallax, turn on **Include the normal Claude app** on the Claude page.
+5. Click **Track Usage** next to a space (Claude spaces know which account they're signed in to) and sign in to that account once more, or add accounts on the Usage page.
 
 ## Where Parallax keeps things
 
@@ -115,7 +119,7 @@ Everything lives in `~/Library/Application Support/Parallax/`:
 | `ChatBackups/` | Chats from before Parallax updated, replaced, deleted or archived them, and each space's Claude settings file from before Parallax filed chats under its groups. **Backups** on the Chats page restores deleted and replaced ones. Deleted after 14 days |
 | `ChatSyncCache.json` | Which chats are already up to date; safe to delete |
 
-When Parallax starts, and every 6 hours while it's open, it also deletes caches that Claude spaces have stopped using: iOS simulator builds (`UserData/simulator-builds`) after 14 days, and the Claude VM image (`UserData/vm_bundles`, about 11 GB, which Claude downloads again the next time the space needs it) after 3 days. Spaces that are open are skipped.
+When Parallax starts, and every 6 hours while it's open, it also deletes caches that Claude spaces have stopped using: iOS simulator builds (`UserData/simulator-builds`) after 14 days, and the Claude VM image (`UserData/vm_bundles`, about 11 GB, which Claude downloads again the next time the space needs it) after 3 days. Spaces that are open are skipped, and so is the normal Claude app.
 
 The same cleanup stores files that are identical in several spaces only once: carried chats, their staged copies, and the Claude Code builds each space downloads. In a closed space, such a file is replaced with an APFS clone of the other space's copy, which shares its disk blocks until one of them changes. Finder and the Storage page still count every clone in full.
 
@@ -125,7 +129,7 @@ The **Storage** page shows how much each space uses (VM image, chats, build cach
 
 - **"Restore saved spaces?"** `state.json` is damaged. **Restore** brings back the newest usable copy of it and keeps the damaged file next to it.
 - **"This account's command-line login has ended."** The provider's login expired. Click **Sign In** on that account.
-- **"Claude is also open without a space."** Claude reopened on its own, usually after updating itself or after a restart, so it shows Claude's default account. Quit it and open your space from Parallax.
+- **"Claude is also open without a space."** Claude reopened on its own, usually after updating itself or after a restart, so it shows Claude's default account. Quit it and open your space from Parallax. To have your chats there too, turn on **Include the normal Claude app** on the Claude page.
 - **Nothing happens after Google sign-in in a Claude space.** The sign-in link went to another Claude window. Open the space from Parallax and choose **Quit Other Claude Windows and Open**, sign in, then open your other spaces again.
 - **"Claude is still open in …"** Claude asked you to confirm quitting, or is waiting for its running Code sessions to finish. Answer it in Claude, then open the space again.
 - **"This chat was continued separately in another account."** Use **Continue Here** on the Chats page to choose the version to go on with. If it replaces the space's own version, that one stays under **Backups** there for 14 days.

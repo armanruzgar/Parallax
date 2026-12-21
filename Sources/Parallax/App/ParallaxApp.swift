@@ -23,5 +23,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         model.quitRequested() ? .terminateLater : .terminateNow
     }
 
-    func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { true }
+    /// Without its window, Parallax goes on updating the normal Claude app. The Dock icon brings the window back.
+    func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { model.normalClaude == nil }
 }

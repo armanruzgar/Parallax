@@ -70,11 +70,20 @@ enum ClaudeProvider {
         return status
     }
 
-    /// The account signed in to a Claude space's Code tab, from its own `.claude.json`.
-    static func signedInEmail(configFolder: URL) -> String? {
+    /// The account signed in to a Claude space's Code tab.
+    static func signedInEmail(in space: ClaudeChats.SpaceFolders) -> String? {
+        guard space.isNormalClaude else { return signedInEmail(configFolder: space.config) }
+        // The normal Claude app shares ~/.claude.json with Claude Code in the terminal, which may use another account.
+        guard let account = ClaudeChats.lastAccount(in: space) else { return nil }
+        return signedInEmail(configFolder: space.config.deletingLastPathComponent(), accountID: account)
+    }
+
+    /// The account in a folder's `.claude.json`, or nothing if `accountID` is another one.
+    static func signedInEmail(configFolder: URL, accountID: String? = nil) -> String? {
         guard let data = try? Data(contentsOf: configFolder.appendingPathComponent(".claude.json")),
               let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               let account = object["oauthAccount"] as? [String: Any],
+              accountID == nil || account["accountUuid"] as? String == accountID,
               let email = (account["emailAddress"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
               !email.isEmpty
         else { return nil }

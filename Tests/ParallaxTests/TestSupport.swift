@@ -2,6 +2,23 @@ import AppKit
 import XCTest
 @testable import Parallax
 
+/// Holds a carry-over back until the test lets it go on.
+final class SyncGate: @unchecked Sendable {
+    private let condition = NSCondition()
+    private var released = false
+    func wait() {
+        condition.lock()
+        while !released { condition.wait() }
+        condition.unlock()
+    }
+    func release() {
+        condition.lock()
+        released = true
+        condition.broadcast()
+        condition.unlock()
+    }
+}
+
 /// No persistent preferences, processes, Trash, or CLI discovery in model tests.
 final class MemoryDefaults: UserDefaults, @unchecked Sendable {
     private var values: [String: Any] = [:]

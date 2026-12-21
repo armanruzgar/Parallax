@@ -3,22 +3,6 @@ import SQLite3
 import XCTest
 @testable import Parallax
 
-private final class SyncGate: @unchecked Sendable {
-    private let condition = NSCondition()
-    private var released = false
-    func wait() {
-        condition.lock()
-        while !released { condition.wait() }
-        condition.unlock()
-    }
-    func release() {
-        condition.lock()
-        released = true
-        condition.broadcast()
-        condition.unlock()
-    }
-}
-
 final class OpenFlowTests: ChatFixture {
     private func writeCookies(in space: ClaudeChats.SpaceFolders, rows: String = "('.claude.ai', 'sessionKey', 0)") throws {
         let cookies = space.sessions.deletingLastPathComponent().appendingPathComponent("Cookies")
