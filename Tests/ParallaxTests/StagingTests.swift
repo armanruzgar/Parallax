@@ -53,7 +53,6 @@ final class StagingTests: ChatFixture {
         let bytes = try Data(contentsOf: native(b))
         let result = ClaudeChats.syncAll(to: b, spaces: [a, b], backups: backups)
         XCTAssertEqual(result.transferred, 1)
-        XCTAssertEqual(result.notes.count, 1)
         XCTAssertTrue(result.issues.isEmpty)
         XCTAssertTrue(try savedFiles().contains { (try? Data(contentsOf: $0)) == bytes })
     }

@@ -27,6 +27,8 @@ struct ChatCopy: Codable, Hashable, Sendable {
     var originCwd: String?
     var worktreePath: String?
     var routine = false
+    /// The sessions the chat had before it was cleared or rewound, oldest first. Claude still shows their messages.
+    var earlierSessions: [String] = []
 
     func hasSameTitle(as other: ChatCopy) -> Bool {
         title == other.title && titleSource == other.titleSource && titleSetAtMs == other.titleSetAtMs
@@ -174,13 +176,13 @@ struct ChatTransfer: Sendable {
     enum Kind: Equatable, Sendable {
         /// The space already has the latest messages.
         case upToDate
-        /// Messages are current, but lineage or previously accepted approvals need to catch up.
+        /// Messages are current, but its name, approvals, earlier sessions or files need to catch up.
         case updateMetadata
-        /// The space's copy is older; it will be updated.
+        /// The space's copy has no messages of its own; it will be updated.
         case update
         /// The space doesn't have this chat yet.
         case add
-        /// Both copies have messages the other lacks. The space's copy is backed up and replaced.
+        /// Both copies have messages the other lacks. Only Continue Here replaces the space's copy, after backing it up.
         case replaceDiverged
     }
 
@@ -200,7 +202,6 @@ struct ChatTransfer: Sendable {
     var approvals: ChatApprovals
     var promoteTranscript = false
     var lineage = ChatLineage()
-    var targetHasOwnMessages = false
     var extendsTarget = false
     var sourceTranscript: URL?
     /// Every space's file for this chat. One that already holds the bytes to write is cloned instead of copied.
@@ -208,10 +209,20 @@ struct ChatTransfer: Sendable {
     var sourceRecord: Data?
     var titleCopy: ChatCopy?
     var marks: [String] = []
+    var earlierSessions: [String] = []
+    /// What Claude keeps about the earlier sessions, as JSON.
+    var history: Data?
+    var files: [ChatFile] = []
 
     func needsReconfirmation(after old: ChatTransfer, blockers: [pid_t]) -> Bool {
         (kind == .replaceDiverged && old.kind != .replaceDiverged) || !blockers.isEmpty
     }
+}
+
+/// A file that belongs to one of a chat's sessions, and its place in the destination.
+struct ChatFile: Equatable, Sendable {
+    var source: URL
+    var target: URL
 }
 
 enum ChatError: LocalizedError {
@@ -219,6 +230,7 @@ enum ChatError: LocalizedError {
     case transcriptMissing
     case unsupported
     case removedInTarget
+    case clearedInTarget
     case unreadableTarget
     case conflictingTranscripts
 
@@ -228,6 +240,7 @@ enum ChatError: LocalizedError {
         case .transcriptMissing: "This chat's messages couldn't be found."
         case .unsupported: "This chat's file format isn't supported."
         case .removedInTarget: "This chat was deleted or archived in that account. Restore it in Claude there, or continue it in another account."
+        case .clearedInTarget: "This chat was cleared in that account and has no new messages yet. Send one in it there first, or continue it in another account."
         case .conflictingTranscripts: "This chat has two different message files in one Claude space, so Parallax left it alone."
         case .unreadableTarget: "The destination has an unreadable or unsupported chat record, so it was left untouched."
         }
@@ -237,7 +250,7 @@ enum ChatError: LocalizedError {
 /// Disposable memo of syncs that changed nothing. Deleting it only causes a full re-check.
 struct ChatSyncCache: Codable, Sendable {
     /// Bump when prepare, apply, or normalization decisions change.
-    static let logicVersion = 7
+    static let logicVersion = 8
     static let currentVersion: String? = (Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String)
         .map { "\(logicVersion)-\($0)" }
     var version = ChatSyncCache.currentVersion ?? ""
@@ -267,7 +280,6 @@ enum ClaudeChats {
         var deleted = 0
         var archived = 0
         var grouped = 0
-        var notes: [String] = []
         var issues: [String] = []
         var checked = 0
         var total = 0
@@ -277,8 +289,8 @@ enum ClaudeChats {
 
         func summary(excluding shown: Set<String> = []) -> String? {
             let unshown = issues.filter { !shown.contains($0) }
-            guard !notes.isEmpty || !unshown.isEmpty else { return nil }
-            var parts = ["Carried over \(transferred) chat\(transferred == 1 ? "" : "s")."] + notes + Array(unshown.prefix(5))
+            guard !unshown.isEmpty else { return nil }
+            var parts = ["Carried over \(transferred) chat\(transferred == 1 ? "" : "s")."] + Array(unshown.prefix(5))
             if unshown.count > 5 { parts.append("…and \(unshown.count - 5) more. See Last carry-over on the Claude page.") }
             return parts.joined(separator: "\n\n")
         }
@@ -430,9 +442,24 @@ enum ClaudeChats {
             archiveSetAtMs: (object["archiveSetAtMs"] as? NSNumber)?.doubleValue,
             originCwd: object["originCwd"] as? String,
             worktreePath: object["worktreePath"] as? String,
-            routine: (object["scheduledTaskId"] as? String).map { !$0.isEmpty } ?? false
+            routine: (object["scheduledTaskId"] as? String).map { !$0.isEmpty } ?? false,
+            earlierSessions: earlierSessions(in: object, current: cli)
         )
     }
+
+    private static func earlierSessions(in object: [String: Any], current: String) -> [String] {
+        let left = ((object["clearHistory"] as? [String: Any])?["left"] as? [Any] ?? [])
+            .compactMap { ($0 as? [String: Any])?["cliSessionId"] }
+        let ids = ["overflowCliSessionIds", "priorCliSessionIds"].flatMap { object[$0] as? [Any] ?? [] } + left
+        return unique(ids.compactMap { $0 as? String }.filter { safeIdentifier($0) && $0 != current })
+    }
+
+    private static func unique(_ ids: [String]) -> [String] {
+        var seen: Set<String> = []
+        return ids.filter { seen.insert($0).inserted }
+    }
+
+    private static func value(_ object: [String: Any], _ key: String) -> Any? { object[key].flatMap { $0 is NSNull ? nil : $0 } }
 
     static let markKeys = ["memoryOff", "earlierToolsUnknown", "earlierToolsMarkRequired", "gmailDownloadCalled",
         "connectorsLeftOut", "cronMade", "simulatorToolsUsed", "firstMessageFromElsewhere", "remoteClientLimits",
@@ -775,7 +802,7 @@ enum ClaudeChats {
                             var waiting = false
                             outcome = outcome.map { transfer in
                                 var transfer = transfer
-                                waiting = transfer.kind != .upToDate && !(transfer.kind == .replaceDiverged && transfer.targetHasOwnMessages)
+                                waiting = transfer.kind != .upToDate && transfer.kind != .replaceDiverged
                                 if !waiting { transfer.transcript = Data() }
                                 return transfer
                             }
@@ -815,19 +842,17 @@ enum ClaudeChats {
                             transfer = try prepare(chat: chat, target: target, spaces: spaces, targetNamespace: targetNamespace,
                                                    projectFolders: folders, read: read)
                         } else { transfer = try slot.outcome.get() }
-                    } catch ChatError.removedInTarget {
-                        cache.stamps[key] = unchanged() // Respect deliberate deletions and archives in this account.
+                    } catch ChatError.removedInTarget, ChatError.clearedInTarget {
+                        cache.stamps[key] = unchanged() // Respect what was deliberately deleted, archived or cleared in this account.
                         return
                     } catch {
                         cache.failed[key] = unchanged()
                         result.issues.append(issue(error, chat: chat))
                         return
                     }
-                    if transfer.kind == .upToDate || (transfer.kind == .replaceDiverged && transfer.targetHasOwnMessages) {
-                        transfer.transcript = Data()
-                    }
+                    if transfer.kind == .upToDate || transfer.kind == .replaceDiverged { transfer.transcript = Data() }
                     observe(transfer)
-                    if transfer.kind == .replaceDiverged && transfer.targetHasOwnMessages {
+                    if transfer.kind == .replaceDiverged {
                         cache.failed[key] = unchanged()
                         result.issues.append("\(chat.title): This chat was continued separately in another account, so \(target.name)'s copy was left unchanged. Use Continue Here on the Chats page to replace it with the most recent copy.")
                         return
@@ -838,9 +863,6 @@ enum ClaudeChats {
                         applied = true
                         try apply(transfer, backups: backups)
                         result.transferred += 1
-                        if transfer.kind == .replaceDiverged {
-                            result.notes.append("\(chat.title): Both accounts had different messages. The previous copy was backed up in \(backups.path).")
-                        }
                         // Apply can create a target project folder; the source listings remain reusable.
                         folders[target.spaceID] = projectFolders(config: target.config)
                         if let before, let after = syncStamp(chat, target: target, targetNamespace: targetNamespace,
@@ -991,15 +1013,16 @@ enum ClaudeChats {
             return $0.namespace.path < $1.namespace.path
         }
         let existing = chat.copies.first(where: isDestination)
-        if existing == nil, let targetNamespace {
-            let tombstone = targetNamespace.appendingPathComponent("deleted_" + chat.id.dropFirst("local_".count))
-            let record = targetNamespace.appendingPathComponent(chat.id + ".json")
+        /// What was deleted, archived or cleared in the destination isn't undone there.
+        func checkRemoved(in namespace: URL) throws {
+            let tombstone = namespace.appendingPathComponent("deleted_" + chat.id.dropFirst("local_".count))
             if FileManager.default.fileExists(atPath: tombstone.path) { throw ChatError.removedInTarget }
-            if let data = try? Data(contentsOf: record),
-               let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any], isArchived(object) {
-                throw ChatError.removedInTarget
-            }
+            guard let object = jsonFile(namespace.appendingPathComponent(chat.id + ".json")) else { return }
+            if isArchived(object) { throw ChatError.removedInTarget }
+            // Claude gives a cleared chat its next session with the first message.
+            if (value(object, "cliSessionId") as? String ?? "").isEmpty { throw ChatError.clearedInTarget }
         }
+        if existing == nil, let targetNamespace { try checkRemoved(in: targetNamespace) }
         let folders = projectFolders.isEmpty ? Self.projectFolders(for: spaces) : projectFolders
         struct TranscriptKey: Hashable { var url: URL; var cwds: Set<String> }
         var uses: [TranscriptKey: Int] = [:]
@@ -1069,52 +1092,170 @@ enum ClaudeChats {
         transfer.sidebarOrderAt = chat.sidebarOrderAt
         transfer.lineage = existing.flatMap { $0.lineage.present ? $0.lineage : nil }
             ?? (copies.filter { !$0.imported } + copies).first { $0.lineage.json != nil }?.lineage ?? ChatLineage()
-        guard let existing else {
-            let record = namespace.appendingPathComponent(source.sessionID + ".json")
-            let tombstone = namespace.appendingPathComponent("deleted_" + source.sessionID.dropFirst("local_".count))
-            if FileManager.default.fileExists(atPath: tombstone.path) { throw ChatError.removedInTarget }
-            if FileManager.default.fileExists(atPath: record.path) {
-                let object = (try? Data(contentsOf: record)).flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }
-                if let object, isArchived(object) { throw ChatError.removedInTarget }
-                throw ChatError.unreadableTarget
+        // Every copy in the source's session went through the same earlier ones, but older versions of Parallax didn't
+        // carry them, so take the fullest list first.
+        let sameSession = [source] + copies.filter { $0.cliSessionID == source.cliSessionID && !$0.isSameCopy(as: source) }
+        let lists = sameSession.map(\.earlierSessions)
+        let earlier = unique((lists.max { $0.count < $1.count } ?? []) + lists.joined())
+        func addSessions(cwd: String) {
+            transfer.earlierSessions = earlier
+            guard transfer.approvals.trusted,
+                  let transcript = try? targetTranscriptURL(transfer, cwd: cwd, cliSessionID: source.cliSessionID) else { return }
+            let origins = sameSession.filter { !isDestination($0) }.compactMap { copy in
+                spaces.first { $0.spaceID == copy.spaceID }.map { (config: $0.config, folders: folders[copy.spaceID] ?? []) }
             }
+            transfer.files = sessionFiles(current: source.cliSessionID, earlier: earlier, from: origins, to: target.config,
+                                          folders: folders[target.spaceID] ?? [], transcript: transcript)
+        }
+        guard let existing else {
+            try checkRemoved(in: namespace)
+            if FileManager.default.fileExists(atPath: namespace.appendingPathComponent(chat.id + ".json").path) { throw ChatError.unreadableTarget }
+            addSessions(cwd: source.cwd)
+            transfer.history = history(of: sameSession)
             return transfer
         }
         transfer.targetRecord = namespace.appendingPathComponent(existing.sessionID + ".json")
         transfer.targetTranscript = existingTranscript?.url
         transfer.targetCwd = existing.cwd
-        func currentKind() -> ChatTransfer.Kind {
+        let targetTranscript = try? existingTranscript?.data.get()
+        if existing == source || targetTranscript.map({ hasPrefix($0, sourceTranscript) }) == true {
             // An already trusted copy can vouch for identical messages in this same directory.
             if existing.cwd != source.cwd { transfer.approvals = existing.approvals }
             else if existing.approvals.trusted { transfer.approvals.trusted = true }
             transfer.promoteTranscript = transfer.approvals.trusted && existing.stagedTranscriptPath != nil
+            if existing.cliSessionID == source.cliSessionID { addSessions(cwd: existing.cwd) }
             // Every copy keeps the newest activity and sidebar order times; focus doesn't affect the order.
-            return existing.approvals == transfer.approvals && existing.lineage == transfer.lineage
+            let current = existing.approvals == transfer.approvals && existing.lineage == transfer.lineage
                 && !transfer.promoteTranscript && existing.lastActivityAt >= transfer.lastActivityAt
                 && existing.sidebarOrderAt >= transfer.sidebarOrderAt
                 && Set(transfer.marks).isSubset(of: Set(existing.marks))
-                && (transfer.titleCopy.map { existing.hasSameTitle(as: $0) } ?? true) ? .upToDate : .updateMetadata
-        }
-        if existing == source {
-            transfer.kind = currentKind()
+                && Set(transfer.earlierSessions).isSubset(of: Set(existing.earlierSessions)) && transfer.files.isEmpty
+                && (transfer.titleCopy.map { existing.hasSameTitle(as: $0) } ?? true)
+            transfer.kind = current ? .upToDate : .updateMetadata
+            if !current, existing.cliSessionID == source.cliSessionID { transfer.history = history(of: sameSession) }
             return transfer
         }
-        guard let targetTranscript = try? existingTranscript?.data.get()
-        else {
-            transfer.kind = .update
-            return transfer
+        transfer.extendsTarget = targetTranscript.map { hasPrefix(sourceTranscript, $0) } ?? false
+        /// This session's messages in one space, read like the two copies being compared.
+        func messages(of session: String, in space: UUID) -> [Data] {
+            nativeTranscripts(cliSessionID: session, in: folders[space] ?? []).compactMap {
+                try? normalizedTranscript(read($0), cwds: source.transcriptCwds.union(existing.transcriptCwds))
+            }
         }
-        if hasPrefix(targetTranscript, sourceTranscript) {
-            transfer.kind = currentKind()
-        } else if hasPrefix(sourceTranscript, targetTranscript) {
-            transfer.extendsTarget = true
-            transfer.kind = .update
-        } else {
-            transfer.kind = .replaceDiverged
-            transfer.targetHasOwnMessages = existing.cliSessionID == source.cliSessionID
-                && holdsOwnMessages(targetTranscript, beyond: sourceTranscript)
+        var diverged = false
+        if let targetTranscript, !transfer.extendsTarget, holdsOwnMessages(targetTranscript, beyond: sourceTranscript) {
+            // Clearing or rewinding a chat starts a new session. The destination may just be in one the source has left.
+            let left = earlier.contains(existing.cliSessionID) && spaces.contains { space in
+                space.spaceID != target.spaceID && messages(of: existing.cliSessionID, in: space.spaceID)
+                    .contains { !holdsOwnMessages(targetTranscript, beyond: $0) }
+            }
+            diverged = !left
         }
+        if !diverged, existing.cliSessionID != source.cliSessionID {
+            // The destination may have been in the source's session before, and added to it.
+            diverged = messages(of: source.cliSessionID, in: target.spaceID).contains { holdsOwnMessages($0, beyond: sourceTranscript) }
+        }
+        transfer.kind = diverged ? .replaceDiverged : .update
+        addSessions(cwd: source.cwd)
+        transfer.history = history(of: sameSession.filter { transfer.extendsTarget || !isDestination($0) })
         return transfer
+    }
+
+    // What describes a chat's earlier sessions, and what describes the messages of the current one.
+    private static let historyKeys = ["clearHistory", "rewindEdges", "priorCliSessionLeftAt"]
+    private static let sessionKeys = ["transcriptCuts", "transcriptModelStates", "givenUpCliSessionIds", "historyOnlyCliSessionId"]
+
+    /// Each part comes from the first copy that has it.
+    private static func history(of copies: [ChatCopy]) -> Data? {
+        var found: [String: Any] = [:]
+        for copy in copies {
+            guard let record = jsonFile(copy.namespace.appendingPathComponent(copy.sessionID + ".json")) else { continue }
+            for key in historyKeys where found[key] == nil { found[key] = value(record, key) }
+        }
+        return found.isEmpty ? nil : try? JSONSerialization.data(withJSONObject: found)
+    }
+
+    /// The destination's own file for this session, or where a new one goes.
+    private static func targetTranscriptURL(_ transfer: ChatTransfer, cwd: String, cliSessionID: String) throws -> URL {
+        let projects = transfer.targetConfig.appendingPathComponent("projects").standardizedFileURL.resolvingSymlinksInPath()
+        if let existing = transfer.targetTranscript, existing.lastPathComponent == cliSessionID + ".jsonl",
+           existing.standardizedFileURL.resolvingSymlinksInPath().deletingLastPathComponent().deletingLastPathComponent() == projects,
+           fileType(existing) == S_IFREG { return existing }
+        return try nativeTranscriptURL(config: transfer.targetConfig, cwd: cwd, cliSessionID: cliSessionID)
+    }
+
+    /// The files of a chat's sessions that the destination lacks or has only the beginning of: the messages from before the
+    /// chat was cleared or rewound, and every session's subagents, saved tool outputs and checkpoints.
+    private static func sessionFiles(current: String, earlier: [String], from origins: [(config: URL, folders: [URL])],
+                                     to config: URL, folders: [URL], transcript: URL) -> [ChatFile] {
+        var found: [URL: URL] = [:]
+        func add(_ file: URL, _ target: URL) {
+            if continues(file, found[target] ?? target) { found[target] = file }
+        }
+        /// Only real folders, so nothing is read or written through a link.
+        func addAll(in folder: URL, _ target: URL) {
+            guard fileType(folder) == S_IFDIR, [nil, S_IFDIR].contains(fileType(target)),
+                  let names = try? FileManager.default.contentsOfDirectory(atPath: folder.path) else { return }
+            for name in names where !name.hasPrefix(".") && !name.hasSuffix(".tmp") {
+                let item = folder.appendingPathComponent(name)
+                if fileType(item) == S_IFDIR { addAll(in: item, target.appendingPathComponent(name)) }
+                else { add(item, target.appendingPathComponent(name)) }
+            }
+        }
+        let projects = config.appendingPathComponent("projects").resolvingSymlinksInPath()
+        let checkpoints = config.resolvingSymlinksInPath().appendingPathComponent("file-history")
+        guard !isDefaultFolder(projects) else { return [] }
+        for origin in origins {
+            for session in [current] + earlier {
+                for file in nativeTranscripts(cliSessionID: session, in: origin.folders) {
+                    let folder = file.deletingLastPathComponent()
+                    let own = session == current ? transcript : nativeTranscripts(cliSessionID: session, in: folders).first
+                    let target = own?.deletingLastPathComponent() ?? projects.appendingPathComponent(folder.lastPathComponent)
+                    guard [nil, S_IFDIR].contains(fileType(target)) else { continue }
+                    if session != current { add(file, target.appendingPathComponent(file.lastPathComponent)) }
+                    addAll(in: folder.appendingPathComponent(session), target.appendingPathComponent(session))
+                }
+                let saved = origin.config.resolvingSymlinksInPath().appendingPathComponent("file-history")
+                guard fileType(saved) == S_IFDIR, [nil, S_IFDIR].contains(fileType(checkpoints)) else { continue }
+                addAll(in: saved.appendingPathComponent(session), checkpoints.appendingPathComponent(session))
+            }
+        }
+        return found.map { ChatFile(source: $0.value, target: $0.key) }.sorted { $0.target.path < $1.target.path }
+    }
+
+    /// Whether `file` is new at `target`, or goes on where the file there ends. Any other file there is left alone.
+    private static func continues(_ file: URL, _ target: URL) -> Bool {
+        guard fileType(file) == S_IFREG, file.pathExtension != "jsonl" || endsWithNewline(file) else { return false }
+        guard let type = fileType(target) else { return true }
+        guard type == S_IFREG, let old = fileSize(target), let new = fileSize(file), old < new,
+              let start = try? Data(contentsOf: target), let data = try? Data(contentsOf: file) else { return false }
+        return hasPrefix(data, start)
+    }
+
+    private static func fileSize(_ url: URL) -> Int64? {
+        var info = stat()
+        return lstat(url.path, &info) == 0 ? info.st_size : nil
+    }
+
+    /// Claude writes a conversation line by line, so one without a final newline is still being written.
+    private static func endsWithNewline(_ url: URL) -> Bool {
+        guard let size = fileSize(url), size > 0, let handle = try? FileHandle(forReadingFrom: url) else { return false }
+        defer { try? handle.close() }
+        return (try? handle.seek(toOffset: UInt64(size - 1))) != nil && (try? handle.read(upToCount: 1)) == Data([0x0A])
+    }
+
+    /// A file that can't be copied never stops the chat.
+    private static func copy(_ file: ChatFile) {
+        let manager = FileManager.default
+        guard !isDefaultFolder(file.target), continues(file.source, file.target) else { return }
+        let folder = file.target.deletingLastPathComponent()
+        let temporary = folder.appendingPathComponent(".\(UUID().uuidString).tmp")
+        try? manager.createDirectory(at: folder, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        // Claude may still be writing the original, so check the copy before it is used.
+        let copied = (try? manager.copyItem(at: file.source, to: temporary)) != nil
+            && (file.target.pathExtension != "jsonl" || endsWithNewline(temporary))
+            && rename(temporary.path, file.target.path) == 0
+        if !copied { try? manager.removeItem(at: temporary) }
     }
 
     private static func holdsOwnMessages(_ target: Data, beyond source: Data) -> Bool {
@@ -1132,7 +1273,7 @@ enum ClaudeChats {
 
     private static func mergeOwnKeys(_ destination: [String: Any], into record: inout [String: Any], transfer: ChatTransfer) {
         let ownKeys = ChatLineage.keys + ["spawnedFromEndNotified", "createdAt",
-            "sessionSettings", "spaceId", "scheduledTaskId", "previousTitles", "prs", "publishedArtifacts", "priorCliSessionIds"]
+            "sessionSettings", "spaceId", "scheduledTaskId", "previousTitles", "prs", "publishedArtifacts"]
         let folderKeys = ["originCwd", "permissionMode", "bypassChosenInApp", "autoChosenInApp", "worktreePath", "worktreeName",
             "worktreePinned", "worktreeLazy", "folderWorktrees", "keptDirtyWorktree", "keptDirtyAt", "worktreeSubfolder",
             "leftWorktreeSubfolder", "enteredWorktree", "keptWorktreeLeftover", "lastWorktreeBranch", "cloudMoveLeftFiles",
@@ -1141,18 +1282,19 @@ enum ClaudeChats {
             "remoteMcpServersConfig", "chromePermissionMode", "chromeAllowedDomains", "cuAllowedApps", "cuGrantFlags"]
         var keys = ownKeys
         if transfer.targetCwd == transfer.source.cwd { keys += folderKeys }
-        if transfer.extendsTarget, destination["cliSessionId"] as? String == transfer.source.cliSessionID {
-            keys += ["rewindEdges", "transcriptCuts", "transcriptModelStates"]
-        }
         for key in keys where destination[key] != nil && !(destination[key] is NSNull) { record[key] = destination[key] }
         if let imported = destination["importedFrom"] as? String { record["importedFrom"] = imported }
         else if transfer.approvals.trusted { record.removeValue(forKey: "importedFrom") }
         else { record["importedFrom"] = "local-1p-code" }
-        if let cli = destination["cliSessionId"] as? String, safeIdentifier(cli), cli != transfer.source.cliSessionID {
-            var prior = record["priorCliSessionIds"] as? [String] ?? []
-            if !prior.contains(cli) { prior.append(cli) }
-            record["priorCliSessionIds"] = prior
-        }
+    }
+
+    /// Names every session the chat had before it was cleared or rewound, so Claude can still show those messages.
+    private static func mergeHistory(_ own: ChatCopy?, into record: inout [String: Any], transfer: ChatTransfer) {
+        let current = record["cliSessionId"] as? String
+        let earlier = unique(transfer.earlierSessions + (own.map { $0.earlierSessions + [$0.cliSessionID] } ?? [])).filter { $0 != current }
+        record["priorCliSessionIds"] = earlier.isEmpty ? nil : earlier
+        let history = transfer.history.flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] } ?? [:]
+        for key in historyKeys where value(record, key) == nil { record[key] = value(history, key) }
     }
 
     // Per-chat settings, lists, message state, and folder facts.
@@ -1167,7 +1309,6 @@ enum ClaudeChats {
 
     private static func mergeSettings(_ source: [String: Any], _ own: [String: Any], into record: inout [String: Any],
                                       transfer: ChatTransfer) {
-        func value(_ object: [String: Any], _ key: String) -> Any? { object[key].flatMap { $0 is NSNull ? nil : $0 } }
         for key in settings { record[key] = value(own, key) ?? value(source, key) }
         let effort = value(own, "effort") != nil ? own : source
         for key in ["effort", "effortInherited"] { record[key] = value(effort, key) }
@@ -1193,6 +1334,8 @@ enum ClaudeChats {
             if !values.isEmpty { record[key] = values }
         }
         for key in conversation { record[key] = value(source, key) }
+        let sameSession = transfer.extendsTarget && own["cliSessionId"] as? String == transfer.source.cliSessionID
+        for key in sessionKeys { record[key] = value(source, key) ?? (sameSession ? value(own, key) : nil) }
         for key in ["workedElsewhereAt", "archiveSetAtMs"] {
             record[key] = [value(own, key) as? NSNumber, value(source, key) as? NSNumber].compactMap { $0 }
                 .max { $0.doubleValue < $1.doubleValue }
@@ -1264,12 +1407,14 @@ enum ClaudeChats {
         let manager = FileManager.default
         let source = transfer.source
         var destination: [String: Any]?
+        var own: ChatCopy?
         if let url = transfer.targetRecord {
             guard fileType(url) == S_IFREG, let data = try? Data(contentsOf: url),
                   let existing = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
                   let copy = parseRecord(data, namespace: transfer.targetNamespace, spaceID: transfer.targetSpaceID),
                   copy.sessionID == transfer.chatID, copy.cwd == transfer.targetCwd else { throw ChatError.unreadableTarget }
             destination = existing
+            own = copy
         }
         var record: [String: Any]
         if transfer.kind == .updateMetadata {
@@ -1287,6 +1432,7 @@ enum ClaudeChats {
                   let sourceRecord = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { throw ChatError.unsupported }
             mergeSettings(sourceRecord, destination ?? [:], into: &record, transfer: transfer)
         }
+        mergeHistory(own, into: &record, transfer: transfer)
         for mark in transfer.marks { record[mark] = true }
         if let title = transfer.titleCopy {
             record["title"] = title.title
@@ -1313,15 +1459,7 @@ enum ClaudeChats {
         var keepsNothing = false
         if transfer.approvals.trusted {
             guard let cwd = record["cwd"] as? String, let cli = record["cliSessionId"] as? String else { throw ChatError.unsupported }
-            let projects = transfer.targetConfig.appendingPathComponent("projects").standardizedFileURL.resolvingSymlinksInPath()
-            if writesTranscript, let existing = transfer.targetTranscript,
-               existing.lastPathComponent == cli + ".jsonl",
-               existing.standardizedFileURL.resolvingSymlinksInPath().deletingLastPathComponent().deletingLastPathComponent() == projects,
-               fileType(existing) == S_IFREG {
-                transcriptURL = existing
-            } else {
-                transcriptURL = writesTranscript ? try nativeTranscriptURL(config: transfer.targetConfig, cwd: cwd, cliSessionID: cli) : nil
-            }
+            transcriptURL = writesTranscript ? try targetTranscriptURL(transfer, cwd: cwd, cliSessionID: cli) : nil
             let cwds = source.transcriptCwds.union(["cwd", "originCwd", "worktreePath"].compactMap { destination?[$0] as? String })
             let original = transcriptURL == nil ? nil : originalBytes(transfer)
             transcriptBytes = transcriptURL.flatMap {
@@ -1351,7 +1489,9 @@ enum ClaudeChats {
                 }
             }
         }
-        let files = [transfer.targetRecord, transcriptBytes != nil ? transfer.targetTranscript : nil,
+        // A session the chat has left keeps its own file. It's only saved when the user replaces what they wrote there.
+        let left = transfer.kind == .update && own?.cliSessionID != source.cliSessionID
+        let files = [transfer.targetRecord, transcriptBytes != nil && !left ? transfer.targetTranscript : nil,
                      transcriptBytes != nil ? transcriptURL : nil].compactMap { $0 }.filter { manager.fileExists(atPath: $0.path) }
         if !files.isEmpty {
             let folder = try backupFolder(in: backups, chatID: transfer.chatID, now: now)
@@ -1373,37 +1513,9 @@ enum ClaudeChats {
                                         attributes: [.posixPermissions: 0o700])
             try writeAtomically(transcriptBytes, to: transcriptURL, cloning: transfer.cloneSources)
         }
-        if transfer.approvals.trusted, let transcriptURL { copySubagents(transfer, to: transcriptURL) }
+        transfer.files.forEach(copy)
         let data = try JSONSerialization.data(withJSONObject: record, options: [.sortedKeys, .withoutEscapingSlashes])
         try writeAtomically(data, to: transfer.targetNamespace.appendingPathComponent(source.sessionID + ".json"))
-    }
-
-    private static func copySubagents(_ transfer: ChatTransfer, to native: URL) {
-        guard let source = transfer.sourceTranscript else { return }
-        let cli = transfer.source.cliSessionID
-        let sourceChat = source.deletingLastPathComponent().appendingPathComponent(cli)
-        let sourceFolder = sourceChat.appendingPathComponent("subagents")
-        let targetChat = native.deletingLastPathComponent().appendingPathComponent(cli)
-        let targetFolder = targetChat.appendingPathComponent("subagents")
-        guard fileType(sourceChat) == S_IFDIR, fileType(sourceFolder) == S_IFDIR,
-              fileType(targetChat) == nil || fileType(targetChat) == S_IFDIR,
-              fileType(targetFolder) == nil || fileType(targetFolder) == S_IFDIR,
-              let files = try? FileManager.default.contentsOfDirectory(at: sourceFolder, includingPropertiesForKeys: nil) else { return }
-        for file in files {
-            let name = file.lastPathComponent
-            guard name.hasPrefix("agent-"), name.hasSuffix(".jsonl") || name.hasSuffix(".meta.json"), fileType(file) == S_IFREG else { continue }
-            let target = targetFolder.appendingPathComponent(name)
-            guard fileType(target) == nil else { continue }
-            if name.hasSuffix(".jsonl") {
-                guard let handle = try? FileHandle(forReadingFrom: file) else { continue }
-                defer { try? handle.close() }
-                guard let size = try? handle.seekToEnd(), size > 0,
-                      (try? handle.seek(toOffset: size - 1)) != nil,
-                      (try? handle.read(upToCount: 1)) == Data([0x0A]) else { continue }
-            }
-            try? FileManager.default.createDirectory(at: targetFolder, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
-            try? FileManager.default.copyItem(at: file, to: target)
-        }
     }
 
     /// Remove only unreferenced digest folders whose bytes provably survive in the current transcript.

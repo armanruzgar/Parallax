@@ -67,20 +67,21 @@ final class CarryTests: ChatFixture {
         XCTAssertTrue(try savedFiles().allSatisfy { $0.pathExtension == "json" })
     }
 
-    func testRewoundChatStillSyncsInBulkAndReportsBackupAsNote() throws {
+    func testChatRewoundElsewhereIsUpdated() throws {
         let a = space("A"), b = space("B")
-        try writeNativeChat(in: a, lines: [line("user", "rewound", sessionID: "rewound")], lastActivity: 200, cliSessionID: "rewound")
+        try writeNativeChat(in: a, lines: [line("user", "old branch"), line("user", "old ending")], lastActivity: 100)
+        try writeNativeChat(in: a, lines: [line("user", "rewound", sessionID: "rewound")], lastActivity: 200, cliSessionID: "rewound",
+                            extra: ["priorCliSessionIds": [cli]])
         try writeNativeChat(in: b, lines: [line("user", "old branch")], lastActivity: 100)
-        let raw = try Data(contentsOf: native(b))
         let result = ClaudeChats.syncAll(to: b, spaces: [a, b], backups: backups)
         XCTAssertEqual(result.transferred, 1)
-        XCTAssertEqual(result.notes.count, 1)
-        XCTAssertTrue(result.issues.isEmpty)
-        XCTAssertTrue(try XCTUnwrap(result.summary).contains(backups.path))
-        XCTAssertTrue(try XCTUnwrap(result.summary).contains("Fix the build"))
+        XCTAssertNil(result.summary)
+        XCTAssertEqual(try record(b)["cliSessionId"] as? String, "rewound")
         XCTAssertEqual(try record(b)["priorCliSessionIds"] as? [String], [cli])
-        XCTAssertEqual(try Data(contentsOf: native(b)), raw)
-        XCTAssertTrue(try savedFiles().contains { (try? Data(contentsOf: $0)) == raw })
+        XCTAssertEqual(try Data(contentsOf: native(b, cli: "rewound")), try Data(contentsOf: native(a, cli: "rewound")))
+        XCTAssertEqual(try Data(contentsOf: native(b)), try Data(contentsOf: native(a)), "The session it left goes on to its end")
+        XCTAssertEqual(try savedFiles().map(\.lastPathComponent), [chatID + ".json"], "No message of B's was replaced")
+        for target in [a, b] { XCTAssertEqual(ClaudeChats.syncAll(to: target, spaces: [a, b], backups: backups).transferred, 0) }
     }
 
     func testForkWithParentSessionLinesIsCarried() throws {
@@ -245,7 +246,7 @@ final class CarryTests: ChatFixture {
         XCTAssertEqual(try transfer(to: b, spaces: [a, b]).kind, .replaceDiverged, "Explicit Continue Here still works")
     }
 
-    func testSubagentSidecarsCopiedWithoutOverwritingOrFollowingLinks() throws {
+    func testSessionFilesCopiedWithoutOverwritingOrFollowingLinks() throws {
         let a = space("A"), b = space("B"), c = space("C")
         try writeNativeChat(in: a, lines: [line("user", "hi")], lastActivity: 100)
         _ = try namespace(b); _ = try namespace(c)
@@ -260,11 +261,12 @@ final class CarryTests: ChatFixture {
         try Data("keep\n".utf8).write(to: destination.appendingPathComponent("agent-existing.jsonl"))
         try FileManager.default.createSymbolicLink(at: folder.appendingPathComponent("agent-link.jsonl"), withDestinationURL: folder.appendingPathComponent("agent-one.jsonl"))
         XCTAssertEqual(ClaudeChats.syncAll(to: b, spaces: [a, b], backups: backups).transferred, 1)
-        for name in ["agent-one.jsonl", "agent-one.meta.json"] {
+        for name in ["agent-one.jsonl", "agent-one.meta.json", "other.jsonl"] {
             XCTAssertEqual(try Data(contentsOf: destination.appendingPathComponent(name)), try Data(contentsOf: folder.appendingPathComponent(name)))
         }
         XCTAssertEqual(try String(contentsOf: destination.appendingPathComponent("agent-existing.jsonl"), encoding: .utf8), "keep\n")
-        for name in ["agent-link.jsonl", "agent-torn.jsonl", "other.jsonl"] { XCTAssertFalse(FileManager.default.fileExists(atPath: destination.appendingPathComponent(name).path)) }
+        for name in ["agent-link.jsonl", "agent-torn.jsonl"] { XCTAssertFalse(FileManager.default.fileExists(atPath: destination.appendingPathComponent(name).path)) }
+        XCTAssertEqual(ClaudeChats.syncAll(to: b, spaces: [a, b], backups: backups).transferred, 0, "Skipped files are no reason to write again")
         try editRecord(a) { $0["importedFrom"] = "local-1p-code" }
         XCTAssertEqual(ClaudeChats.syncAll(to: c, spaces: [a, c], backups: backups).transferred, 1)
         XCTAssertFalse(FileManager.default.fileExists(atPath: c.config.appendingPathComponent("projects").path))

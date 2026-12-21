@@ -59,12 +59,11 @@ final class SyncReportingTests: ChatFixture {
         XCTAssertTrue(cache.stamps.isEmpty); XCTAssertTrue(cache.failed.isEmpty); XCTAssertTrue(ClaudeChats.scan([b]).isEmpty)
     }
 
-    func testSummaryExcludesShownIssuesButKeepsNotes() {
+    func testSummaryExcludesShownIssues() {
         var result = ClaudeChats.SyncResult()
-        result.transferred = 1; result.notes = ["Backed up in /scratch/Backups."]; result.issues = ["Broken chat."]
-        XCTAssertEqual(result.summary(excluding: ["Broken chat."]), "Carried over 1 chat.\n\nBacked up in /scratch/Backups.")
-        result.notes = []
-        XCTAssertNil(result.summary(excluding: ["Broken chat."]))
+        result.transferred = 1; result.issues = ["Broken chat.", "Other chat."]
+        XCTAssertEqual(result.summary(excluding: ["Broken chat."]), "Carried over 1 chat.\n\nOther chat.")
+        XCTAssertNil(result.summary(excluding: ["Broken chat.", "Other chat."]))
     }
 
     func testSummaryCapsIssuesWithPointerAndAdviceFitsCause() throws {

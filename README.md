@@ -49,7 +49,7 @@ A space is a separate copy of an app with its own sign-in and data. Open as many
 
 **Claude.** Opening a Claude space brings in the Claude Code chats and new messages from your other Claude spaces, so you can pick up where you left off in another account.
 
-- **Carried over:** messages, the newest name you gave a chat, per-chat settings such as model, effort and memory turned off, sub-chats nested under their parent chat, forked chats, subagent conversations, and chat approvals you already accepted.
+- **Carried over:** messages, including those from before you cleared or rewound a chat, the newest name you gave it, per-chat settings such as model, effort and memory turned off, sub-chats nested under their parent chat, forked chats, subagent conversations, saved tool outputs, the file checkpoints that rewinding restores, and chat approvals you already accepted.
 - **Kept per account:** sign-ins, regular claude.ai chats and artifacts, account policies, workspace trust, and tool grants. A new copy starts with the chat's settings; after that, each space keeps its own. For a chat in the same project, each space keeps its own permission mode and worktree.
 - **Continue a specific chat:** pick it on the Chats page and choose **Continue Here** next to the space you want.
 - **Signed out:** a space whose sign-in ended still gets your chats when you open it. Sign back in with the same account and they're there.

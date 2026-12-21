@@ -552,7 +552,6 @@ final class ChatTests: ChatFixture {
             let result = ClaudeChats.syncAll(to: b, spaces: [a, b], backups: backups, cache: &cache)
             XCTAssertEqual(result.transferred, 0)
             XCTAssertEqual(result.issues.count, 1)
-            XCTAssertTrue(result.notes.isEmpty)
             XCTAssertTrue(try XCTUnwrap(result.summary).contains("Continue Here"))
             XCTAssertEqual(try ClaudeChats.pendingChatCount(to: b, spaces: [a, b], cache: cache), 0)
             XCTAssertEqual(try Data(contentsOf: native(b)), original)

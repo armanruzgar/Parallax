@@ -193,7 +193,7 @@ private struct ContinueSheet: View {
         let name = target?.name ?? "this space"
         return switch transfer.kind {
         case .upToDate: "\(name) already has the latest messages. Claude opens with this chat."
-        case .updateMetadata: "\(name) already has the latest messages. Its sub-chat nesting and accepted chat approvals are brought up to date, then Claude opens with it."
+        case .updateMetadata: "\(name) already has the latest messages. Its name, approvals and other details are brought up to date, then Claude opens with it."
         case .add: "The chat and its accepted approvals are copied from \(sourceName) into \(name), then Claude opens with it. Previously unconfirmed imports still need approval in Claude."
         case .update: "\(name) has an older copy. It's updated with the newer messages from \(sourceName), then Claude opens with it."
         case .replaceDiverged:

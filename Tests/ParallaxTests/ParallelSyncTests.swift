@@ -70,8 +70,12 @@ final class ParallelSyncTests: ChatFixture {
         }
         try write(a, "own", ["common", "A branch"], activity: 8_000)
         try write(b, "own", ["common", "B branch"])
-        try write(a, "replace", ["new branch"], activity: 8_001)
+        try write(a, "replace", ["old branch", "old ending"], cli: "old-cli")
+        try write(a, "replace", ["new branch"], activity: 8_001, extra: ["priorCliSessionIds": ["old-cli"]])
         try write(b, "replace", ["old branch"], cli: "old-cli")
+        let agent = native(a, cli: "chat00").deletingPathExtension().appendingPathComponent("subagents/agent-1.jsonl")
+        try FileManager.default.createDirectory(at: agent.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try Data("{}\n".utf8).write(to: agent)
         try write(a, "broken", ["placeholder"], activity: 8_002)
         try Data("{broken\n".utf8).write(to: native(a, cli: "broken"))
         try write(a, "deleted", ["deleted"])
@@ -118,8 +122,9 @@ final class ParallelSyncTests: ChatFixture {
             "sourceCLI": transfer.source.cliSessionID,
             "transcript": SHA256.hash(data: transfer.transcript).map { String(format: "%02x", $0) }.joined(),
             "approvals": String(describing: transfer.approvals), "promote": String(transfer.promoteTranscript),
-            "lineagePresent": String(transfer.lineage.present), "own": String(transfer.targetHasOwnMessages),
-            "extends": String(transfer.extendsTarget),
+            "lineagePresent": String(transfer.lineage.present), "extends": String(transfer.extendsTarget),
+            "earlier": transfer.earlierSessions.joined(separator: " "),
+            "files": transfer.files.map { relative($0.source.path + " > " + $0.target.path, to: root) }.joined(separator: "\n"),
         ]
         values["targetRecord"] = transfer.targetRecord.map { relative($0.path, to: root) }
         values["targetTranscript"] = transfer.targetTranscript.map { relative($0.path, to: root) }
@@ -192,7 +197,6 @@ final class ParallelSyncTests: ChatFixture {
                 XCTAssertEqual(a.transferred, b.transferred); XCTAssertEqual(a.checked, b.checked)
                 XCTAssertEqual(a.total, b.total); XCTAssertEqual(a.stopped, b.stopped)
                 XCTAssertEqual(a.issues.map { relative($0, to: serial) }, b.issues.map { relative($0, to: parallel) })
-                XCTAssertEqual(a.notes.map { relative($0, to: serial) }, b.notes.map { relative($0, to: parallel) })
                 XCTAssertEqual(observations[0], observations[1])
                 XCTAssertEqual(Set(caches[0].stamps.keys), Set(caches[1].stamps.keys))
                 XCTAssertEqual(Set(caches[0].failed.keys), Set(caches[1].failed.keys))
@@ -203,7 +207,8 @@ final class ParallelSyncTests: ChatFixture {
                     if target == 1 {
                         // P's update brought Q's messages; only its older activity time is left to copy.
                         XCTAssertEqual(observations[0].first { $0["chatID"] == "local_Q" }?["kind"], "updateMetadata")
-                        XCTAssertFalse(a.notes.isEmpty)
+                        XCTAssertEqual(observations[0].first { $0["chatID"] == "local_replace" }?["kind"], "update")
+                        XCTAssertEqual(observations[0].filter { $0["files"] != "" }.count, 2)
                         XCTAssertEqual(a.issues.count, 3)
                     }
                     if target == 2 {

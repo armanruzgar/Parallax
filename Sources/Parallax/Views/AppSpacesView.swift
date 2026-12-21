@@ -35,7 +35,7 @@ struct AppSpacesView: View {
                     if let last = model.lastSync {
                         TimelineView(.everyMinute) { context in
                             DisclosureGroup("Last carry-over \(relativeTime(last.date, now: context.date)): \(last.result.transferred) chats carried, \(last.result.issues.count) issues") {
-                                ForEach(Array((last.result.notes + last.result.issues).enumerated()), id: \.offset) { _, text in
+                                ForEach(Array(last.result.issues.enumerated()), id: \.offset) { _, text in
                                     Text(text).textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading)
                                 }
                             }
