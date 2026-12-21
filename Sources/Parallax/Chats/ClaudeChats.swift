@@ -20,9 +20,17 @@ struct ChatCopy: Codable, Hashable, Sendable {
     var lineage = ChatLineage()
     var imported = false
     var titleSource: String?
+    var titleSetAtMs: Double?
+    var marks: [String] = []
+    var workedElsewhereAt: Double?
+    var archiveSetAtMs: Double?
     var originCwd: String?
     var worktreePath: String?
     var routine = false
+
+    func hasSameTitle(as other: ChatCopy) -> Bool {
+        title == other.title && titleSource == other.titleSource && titleSetAtMs == other.titleSetAtMs
+    }
 
     /// Claude's Code sidebar sorts by this time.
     var sidebarOrderAt: Double { lastTurnEdgeAt ?? lastActivityAt }
@@ -142,7 +150,15 @@ struct Chat: Identifiable, Hashable, Sendable {
             return $0.namespace.path < $1.namespace.path
         }[0]
     }
-    var title: String { newest.title ?? "Untitled conversation" }
+    func chosenTitle(source: ChatCopy, destination: ChatCopy? = nil) -> ChatCopy? {
+        let chosen = copies.filter { ["user", "tool"].contains($0.titleSource ?? "") && $0.title != nil }
+        let latest = chosen.map { $0.titleSetAtMs ?? 0 }.max()
+        guard let latest else { return nil }
+        let tied = chosen.filter { ($0.titleSetAtMs ?? 0) == latest }
+        return tied.first { $0 == source } ?? tied.first { $0 == destination }
+            ?? tied.sorted { $0.namespace.path < $1.namespace.path }.first
+    }
+    var title: String { (chosenTitle(source: newest) ?? newest).title ?? "Untitled conversation" }
     var project: String { URL(fileURLWithPath: newest.cwd).lastPathComponent }
     var lastActivity: Date { Date(timeIntervalSince1970: newest.lastActivityAt / 1000) }
     var lastFocusedAt: Double? { copies.compactMap(\.lastFocusedAt).max() }
@@ -186,6 +202,9 @@ struct ChatTransfer: Sendable {
     var sourceTranscript: URL?
     /// Every space's file for this chat. One that already holds the bytes to write is cloned instead of copied.
     var cloneSources: [URL] = []
+    var sourceRecord: Data?
+    var titleCopy: ChatCopy?
+    var marks: [String] = []
 
     func needsReconfirmation(after old: ChatTransfer, blockers: [pid_t]) -> Bool {
         (kind == .replaceDiverged && old.kind != .replaceDiverged) || !blockers.isEmpty
@@ -215,7 +234,7 @@ enum ChatError: LocalizedError {
 /// Disposable memo of syncs that changed nothing. Deleting it only causes a full re-check.
 struct ChatSyncCache: Codable, Sendable {
     /// Bump when prepare, apply, or normalization decisions change.
-    static let logicVersion = 6
+    static let logicVersion = 7
     static let currentVersion: String? = (Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String)
         .map { "\(logicVersion)-\($0)" }
     var version = ChatSyncCache.currentVersion ?? ""
@@ -382,7 +401,7 @@ enum ClaudeChats {
               let sessionID = object["sessionId"] as? String, sessionID.hasPrefix("local_"), safeIdentifier(sessionID),
               let cli = object["cliSessionId"] as? String, safeIdentifier(cli),
               let cwd = object["cwd"] as? String, cwd.hasPrefix("/"),
-              (object["isArchived"] as? Bool) != true,
+              !isArchived(object),
               object["sshConfig"] == nil || object["sshConfig"] is NSNull,
               object["wslConfig"] == nil || object["wslConfig"] is NSNull
         else { return nil }
@@ -402,10 +421,30 @@ enum ClaudeChats {
             lineage: ChatLineage(record: object, sessionID: sessionID),
             imported: object["importedFrom"] != nil && !(object["importedFrom"] is NSNull),
             titleSource: object["titleSource"] as? String,
+            titleSetAtMs: (object["titleSetAtMs"] as? NSNumber)?.doubleValue,
+            marks: marks(in: object),
+            workedElsewhereAt: (object["workedElsewhereAt"] as? NSNumber)?.doubleValue,
+            archiveSetAtMs: (object["archiveSetAtMs"] as? NSNumber)?.doubleValue,
             originCwd: object["originCwd"] as? String,
             worktreePath: object["worktreePath"] as? String,
             routine: (object["scheduledTaskId"] as? String).map { !$0.isEmpty } ?? false
         )
+    }
+
+    static let markKeys = ["memoryOff", "earlierToolsUnknown", "earlierToolsMarkRequired", "gmailDownloadCalled",
+        "connectorsLeftOut", "cronMade", "simulatorToolsUsed", "firstMessageFromElsewhere", "remoteClientLimits",
+        "remoteControlDescendant", "codeModeHasBeenAuto", "fromCliTranscript"]
+
+    static func marks(in object: [String: Any]) -> [String] {
+        markKeys.filter {
+            object[$0] as? Bool == true || ($0 == "earlierToolsMarkRequired"
+                && (object["rosyPuzzleId"] as? String).flatMap(UUID.init(uuidString:)) != nil)
+        }.sorted()
+    }
+
+    static func isArchived(_ object: [String: Any]) -> Bool {
+        object["isArchived"] as? Bool == true
+            || (object["archivedInTerminalAtMs"] as? NSNumber).map { CFGetTypeID($0) != CFBooleanGetTypeID() } == true
     }
 
     fileprivate static func safeIdentifier(_ value: String) -> Bool {
@@ -647,7 +686,7 @@ enum ClaudeChats {
                     if FileManager.default.fileExists(atPath: tombstone.path) { return false }
                     guard let data = try? Data(contentsOf: file),
                           let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return true }
-                    if object["isArchived"] as? Bool == true { return false }
+                    if isArchived(object) { return false }
                     if ["sshConfig", "wslConfig"].contains(where: { object[$0] != nil && !(object[$0] is NSNull) }) { return false }
                     if object["cliSessionId"] == nil || object["cliSessionId"] is NSNull || object["cliSessionId"] as? String == "" { return false }
                     guard let copy = parseRecord(data, namespace: namespace, spaceID: space.spaceID) else { return true }
@@ -669,10 +708,10 @@ enum ClaudeChats {
             }
         }
         var removed = Set(removals.map(\.chat.id))
-        for chat in archivedElsewhere(all, spaces: spaces, except: target.spaceID) where !removed.contains(chat.id) {
+        for (chat, at) in archivedElsewhere(all, spaces: spaces, except: target.spaceID) where !removed.contains(chat.id) {
             for copy in chat.copies where copy.spaceID == target.spaceID {
                 do {
-                    try archive(copy, backups: backups)
+                    try archive(copy, at: at, backups: backups)
                     result.archived += 1
                 } catch { result.issues.append(issue(error, chat: chat)) }
             }
@@ -829,7 +868,7 @@ enum ClaudeChats {
                                  otherSpacesOnly: Bool = false) throws -> Int {
         let all = scan(spaces)
         let removals = deletedElsewhere(all, spaces: spaces, except: target.spaceID).map(\.chat)
-            + archivedElsewhere(all, spaces: spaces, except: target.spaceID)
+            + archivedElsewhere(all, spaces: spaces, except: target.spaceID).map(\.chat)
         let removed = Set(removals.map(\.id))
         let deletions = Set(removals.filter { $0.copies.contains { $0.spaceID == target.spaceID } }.map(\.id)).count
         let chats = all.filter { !removed.contains($0.id) }
@@ -884,31 +923,32 @@ enum ClaudeChats {
         try FileManager.default.removeItem(at: record)
     }
 
-    /// Chats archived in another space and not used anywhere since. Claude keeps no archive time,
-    /// so the archived record's last write stands in for it; Parallax never writes to archived records.
-    static func archivedElsewhere(_ chats: [Chat], spaces: [SpaceFolders], except target: UUID? = nil) -> [Chat] {
+    /// Chats archived elsewhere after their last use, unless unarchived in the target since.
+    static func archivedElsewhere(_ chats: [Chat], spaces: [SpaceFolders], except target: UUID? = nil) -> [(chat: Chat, at: Double)] {
         var archives: [String: Double] = [:]
         for space in spaces where space.spaceID != target {
             for namespace in namespaces(in: space) {
                 for file in recordFiles(in: namespace) {
                     guard let data = try? Data(contentsOf: file),
-                          let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-                          object["isArchived"] as? Bool == true,
+                          let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any], isArchived(object),
                           let id = object["sessionId"] as? String, file.lastPathComponent == id + ".json",
-                          let modified = (try? file.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate
-                    else { continue }
-                    archives[id] = max(archives[id] ?? 0, modified.timeIntervalSince1970 * 1000)
+                          let modified = (try? file.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate else { continue }
+                    let at = (object["archivedInTerminalAtMs"] as? NSNumber)?.doubleValue
+                        ?? (object["archiveSetAtMs"] as? NSNumber)?.doubleValue ?? modified.timeIntervalSince1970 * 1000
+                    archives[id] = max(archives[id] ?? 0, at)
                 }
             }
         }
-        return chats.filter { chat in
-            guard let at = archives[chat.id] else { return false }
-            return at > chat.copies.map(\.lastActivityAt).max() ?? 0
+        return chats.compactMap { chat in
+            guard let at = archives[chat.id],
+                  at > (chat.copies.map { max($0.lastActivityAt, $0.lastTurnEdgeAt ?? 0, $0.workedElsewhereAt ?? 0) }.max() ?? 0),
+                  !chat.copies.contains(where: { (target == nil || $0.spaceID == target) && ($0.archiveSetAtMs ?? 0) >= at }) else { return nil }
+            return (chat, at)
         }
     }
 
-    /// Archives a copy the way Claude does, after saving its record in the backups. The caller must quit its Claude first.
-    static func archive(_ copy: ChatCopy, backups: URL, now: Date = Date()) throws {
+    /// Archives a copy after saving its record. The caller must quit its Claude first.
+    static func archive(_ copy: ChatCopy, at: Double, backups: URL, now: Date = Date()) throws {
         guard !isDefaultFolder(copy.namespace) else {
             throw LaunchError.invalidSetting("Chat carry-over can't write to Claude's default folders.")
         }
@@ -919,6 +959,8 @@ enum ClaudeChats {
         let folder = try backupFolder(in: backups, chatID: copy.sessionID, now: now)
         try data.write(to: folder.appendingPathComponent(record.lastPathComponent))
         object["isArchived"] = true
+        object["archiveSetAtMs"] = at
+        object.removeValue(forKey: "archivedInTerminalAtMs")
         try writeAtomically(JSONSerialization.data(withJSONObject: object, options: [.sortedKeys, .withoutEscapingSlashes]), to: record)
     }
 
@@ -951,7 +993,7 @@ enum ClaudeChats {
             let record = targetNamespace.appendingPathComponent(chat.id + ".json")
             if FileManager.default.fileExists(atPath: tombstone.path) { throw ChatError.removedInTarget }
             if let data = try? Data(contentsOf: record),
-               let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any], object["isArchived"] as? Bool == true {
+               let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any], isArchived(object) {
                 throw ChatError.removedInTarget
             }
         }
@@ -996,6 +1038,7 @@ enum ClaudeChats {
             }
         }
         guard let (source, sourceTranscript, sourceURL) = selected else { throw unreadable }
+        let sourceRecord = try? Data(contentsOf: source.namespace.appendingPathComponent(source.sessionID + ".json"))
         if let error = existingError as? ChatError {
             if case .conflictingTranscripts = error { throw error }
             if case .unsupported = error, existingTranscript == nil { throw error }
@@ -1014,6 +1057,9 @@ enum ClaudeChats {
             targetNamespace: namespace, transcript: sourceTranscript, lastFocusedAt: chat.lastFocusedAt,
             targetConfig: target.config, approvals: approvals
         )
+        transfer.sourceRecord = sourceRecord
+        transfer.titleCopy = chat.chosenTitle(source: source, destination: existing)
+        transfer.marks = Array(Set(copies.flatMap(\.marks))).sorted()
         transfer.sourceTranscript = sourceURL
         transfer.cloneSources = [sourceURL] + uses.keys.map(\.url).filter { $0 != sourceURL }.sorted { $0.path < $1.path }
         transfer.lastActivityAt = copies[0].lastActivityAt
@@ -1026,9 +1072,10 @@ enum ClaudeChats {
             if FileManager.default.fileExists(atPath: tombstone.path) { throw ChatError.removedInTarget }
             if FileManager.default.fileExists(atPath: record.path) {
                 let object = (try? Data(contentsOf: record)).flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }
-                if object?["isArchived"] as? Bool == true { throw ChatError.removedInTarget }
+                if let object, isArchived(object) { throw ChatError.removedInTarget }
                 throw ChatError.unreadableTarget
             }
+
             return transfer
         }
         transfer.targetRecord = namespace.appendingPathComponent(existing.sessionID + ".json")
@@ -1042,15 +1089,19 @@ enum ClaudeChats {
             // Every copy keeps the newest activity and sidebar order times; focus doesn't affect the order.
             return existing.approvals == transfer.approvals && existing.lineage == transfer.lineage
                 && !transfer.promoteTranscript && existing.lastActivityAt >= transfer.lastActivityAt
-                && existing.sidebarOrderAt >= transfer.sidebarOrderAt ? .upToDate : .updateMetadata
+                && existing.sidebarOrderAt >= transfer.sidebarOrderAt
+                && Set(transfer.marks).isSubset(of: Set(existing.marks))
+                && (transfer.titleCopy.map { existing.hasSameTitle(as: $0) } ?? true) ? .upToDate : .updateMetadata
         }
         if existing == source {
             transfer.kind = currentKind()
+
             return transfer
         }
         guard let targetTranscript = try? existingTranscript?.data.get()
         else {
             transfer.kind = .update
+
             return transfer
         }
         if hasPrefix(targetTranscript, sourceTranscript) {
@@ -1063,6 +1114,7 @@ enum ClaudeChats {
             transfer.targetHasOwnMessages = existing.cliSessionID == source.cliSessionID
                 && holdsOwnMessages(targetTranscript, beyond: sourceTranscript)
         }
+
         return transfer
     }
 
@@ -1080,25 +1132,20 @@ enum ClaudeChats {
     }
 
     private static func mergeOwnKeys(_ destination: [String: Any], into record: inout [String: Any], transfer: ChatTransfer) {
-        let ownKeys = ChatLineage.keys + ["spawnedFromEndNotified", "createdAt", "model", "effort", "effortInherited", "agent",
-            "sessionSettings", "spawnSeed", "isStarred", "color", "spaceId", "scheduledTaskId", "autoArchiveExempt",
-            "autoArchiveOnPrClose", "prs", "publishedArtifacts", "priorCliSessionIds"]
+        let ownKeys = ChatLineage.keys + ["spawnedFromEndNotified", "createdAt",
+            "sessionSettings", "spaceId", "scheduledTaskId", "previousTitles", "prs", "publishedArtifacts", "priorCliSessionIds"]
         let folderKeys = ["originCwd", "permissionMode", "bypassChosenInApp", "autoChosenInApp", "worktreePath", "worktreeName",
-            "worktreePinned", "worktreeLazy", "folderWorktrees", "keptDirtyWorktree", "keptDirtyAt", "gitAnchors",
-            "gitAnchorsLookupOnly", "gitAnchorsFolderRealpath", "branch", "sourceBranch", "writtenBranches",
+            "worktreePinned", "worktreeLazy", "folderWorktrees", "keptDirtyWorktree", "keptDirtyAt", "worktreeSubfolder",
+            "leftWorktreeSubfolder", "enteredWorktree", "keptWorktreeLeftover", "lastWorktreeBranch", "cloudMoveLeftFiles",
+            "linkedLaunchFolder", "writtenBranches",
             "requestedAdditionalFolders", "sessionPermissionUpdates", "alwaysAllowedReasons", "enabledMcpTools",
-            "remoteMcpServersConfig", "withheldConnectorHosts", "chromePermissionMode", "chromeAllowedDomains", "cuAllowedApps", "cuGrantFlags"]
+            "remoteMcpServersConfig", "chromePermissionMode", "chromeAllowedDomains", "cuAllowedApps", "cuGrantFlags"]
         var keys = ownKeys
         if transfer.targetCwd == transfer.source.cwd { keys += folderKeys }
         if transfer.extendsTarget, destination["cliSessionId"] as? String == transfer.source.cliSessionID {
             keys += ["rewindEdges", "transcriptCuts", "transcriptModelStates"]
         }
         for key in keys where destination[key] != nil && !(destination[key] is NSNull) { record[key] = destination[key] }
-        if ["user", "tool"].contains(destination["titleSource"] as? String ?? ""),
-           !["user", "tool"].contains(transfer.source.titleSource ?? "") {
-            record["title"] = destination["title"] as? String
-            record["titleSource"] = destination["titleSource"] as? String
-        }
         if let imported = destination["importedFrom"] as? String { record["importedFrom"] = imported }
         else if transfer.approvals.trusted { record.removeValue(forKey: "importedFrom") }
         else { record["importedFrom"] = "local-1p-code" }
@@ -1106,6 +1153,53 @@ enum ClaudeChats {
             var prior = record["priorCliSessionIds"] as? [String] ?? []
             if !prior.contains(cli) { prior.append(cli) }
             record["priorCliSessionIds"] = prior
+        }
+    }
+
+    // Per-chat settings, lists, message state, and folder facts.
+    private static let settings = ["model", "agent", "isStarred", "color", "autoArchiveExempt", "autoArchiveOnPrClose",
+        "codeMode", "inheritedPick", "startChain", "starryFog", "terminalClaudeTabOrdinal"]
+    private static let lists = ["withheldConnectorHosts", "writtenRepositories", "earlierToolsNamed", "cliMcpAppServerNames",
+        "asides"]
+    private static let conversation = ["completedTurns", "toolsHeldUntilAnswer", "toolsHeldFor", "cliSessionIdsLeftSinceAnswer",
+        "outsideTextSinceAnswer", "quoteMayBeUnreported", "adoptedFromOtherSurface"]
+    private static let folderFacts = ["folderPlace", "cwdMoves", "gitAnchors", "gitAnchorsLookupOnly", "gitAnchorsFolderRealpath",
+        "branch", "sourceBranch"]
+
+    private static func mergeSettings(_ source: [String: Any], _ own: [String: Any], into record: inout [String: Any],
+                                      transfer: ChatTransfer) {
+        func value(_ object: [String: Any], _ key: String) -> Any? { object[key].flatMap { $0 is NSNull ? nil : $0 } }
+        for key in settings { record[key] = value(own, key) ?? value(source, key) }
+        let effort = value(own, "effort") != nil ? own : source
+        for key in ["effort", "effortInherited"] { record[key] = value(effort, key) }
+        if let seed = value(own, "spawnSeed") { record["spawnSeed"] = seed }
+        else if let seed = source["spawnSeed"] as? [String: Any] {
+            let clean = seed.filter { ["systemPrompt", "systemPromptAppend"].contains($0.key) && $0.value is String }
+            record["spawnSeed"] = clean.isEmpty ? nil : clean
+        }
+        if value(own, "remoteControlUserEnabled") != nil { record["remoteControlUserEnabled"] = own["remoteControlUserEnabled"] }
+        else if source["remoteControlUserEnabled"] as? Bool == false { record["remoteControlUserEnabled"] = false }
+        record["recordKind"] = value(own, "recordKind")
+            ?? ((source["recordKind"] as? String == "ccd") ? source["recordKind"] : nil)
+        for key in lists {
+            var values: [Any] = []
+            for item in (own[key] as? [Any] ?? []) + (source[key] as? [Any] ?? []) {
+                if key == "asides", let id = (item as? [String: Any])?["messageUuid"] as? String,
+                   let index = values.firstIndex(where: { ($0 as? [String: Any])?["messageUuid"] as? String == id }) {
+                    values[index] = item
+                    continue
+                }
+                if !values.contains(where: { ($0 as? NSObject)?.isEqual(item) == true }) { values.append(item) }
+            }
+            if !values.isEmpty { record[key] = values }
+        }
+        for key in conversation { record[key] = value(source, key) }
+        for key in ["workedElsewhereAt", "archiveSetAtMs"] {
+            record[key] = [value(own, key) as? NSNumber, value(source, key) as? NSNumber].compactMap { $0 }
+                .max { $0.doubleValue < $1.doubleValue }
+        }
+        for key in folderFacts {
+            record[key] = (transfer.targetCwd == transfer.source.cwd ? value(own, key) : nil) ?? value(source, key)
         }
     }
 
@@ -1188,6 +1282,19 @@ enum ClaudeChats {
                       "originCwd": source.originCwd ?? source.cwd, "sessionId": source.sessionID]
             if let title = source.title { record["title"] = title; record["titleSource"] = source.titleSource }
             if let destination { mergeOwnKeys(destination, into: &record, transfer: transfer) }
+        }
+        if transfer.kind != .updateMetadata {
+            guard let data = transfer.sourceRecord,
+                  let sourceRecord = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { throw ChatError.unsupported }
+            mergeSettings(sourceRecord, destination ?? [:], into: &record, transfer: transfer)
+        }
+        for mark in transfer.marks { record[mark] = true }
+        if let title = transfer.titleCopy {
+            record["title"] = title.title
+            record["titleSource"] = title.titleSource
+            record["titleSetAtMs"] = title.titleSetAtMs
+        } else if transfer.kind != .updateMetadata {
+            record["titleSetAtMs"] = source.titleSetAtMs
         }
         mergeTimes(destination, into: &record, transfer: transfer)
         let tombstone = transfer.targetNamespace.appendingPathComponent("deleted_" + transfer.chatID.dropFirst("local_".count))

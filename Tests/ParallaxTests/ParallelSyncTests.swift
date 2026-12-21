@@ -77,7 +77,7 @@ final class ParallelSyncTests: ChatFixture {
         try write(a, "deleted", ["deleted"])
         try Data().write(to: namespace(b).appendingPathComponent("deleted_deleted"))
         try write(a, "archived", ["archived"])
-        try write(b, "archived", ["archived"], extra: ["isArchived": true])
+        try write(b, "archived", ["archived"], extra: ["isArchived": true, "archiveSetAtMs": 200])
         try write(a, "conflict", ["first"], activity: 8_003)
         let duplicate = a.config.appendingPathComponent("projects/duplicate/conflict.jsonl")
         try FileManager.default.createDirectory(at: duplicate.deletingLastPathComponent(), withIntermediateDirectories: true)
