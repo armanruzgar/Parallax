@@ -49,4 +49,40 @@ final class CodexResetTests: XCTestCase {
         XCTAssertNil(failed.resets)
         XCTAssertEqual(failed.usageError, "Synthetic failure")
     }
+
+    func testOnlySignedInCodexAccountsShowResetsUntilTheyExpire() throws {
+        var account = UsageAccount(provider: .codex, label: "Synthetic")
+        XCTAssertNil(try JSONDecoder().decode(UsageAccount.self, from: JSONEncoder().encode(account)).resets)
+        let available = LimitReset(kind: "usage limit reset", count: 1, expiresAt: now.addingTimeInterval(1))
+        account.resets = [LimitReset(kind: "usage limit reset", count: 1, expiresAt: now), available]
+        XCTAssertEqual(account.availableResets(at: now), [])
+        account.signedIn = true
+        XCTAssertEqual(account.availableResets(at: now), [available])
+        account.provider = .claude
+        XCTAssertEqual(account.availableResets(at: now), [], "Saved by an older version of Parallax")
+    }
+
+    @MainActor
+    func testFailedReadKeepsTheLastResets() async throws {
+        let support = FileManager.default.temporaryDirectory.appendingPathComponent("parallax-resets-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: support, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: support) }
+        let model = AppModel(support: support, defaults: MemoryDefaults(), startServices: false, hooks: testHooks())
+        let account = UsageAccount(provider: .codex, label: "Synthetic", signedIn: true)
+        let resets = [LimitReset(kind: "usage limit reset", count: 1)], windows = [UsageWindow(title: "Session", percent: 10)]
+        model.accounts = [account]
+        for (status, expected) in [
+            (ProviderStatus(windows: windows, resets: resets), resets),
+            (ProviderStatus(windows: [], usageError: "Synthetic failure"), resets),
+            (ProviderStatus(windows: windows, resets: []), [])
+        ] {
+            model.readStatus = { _ in status }
+            await model.refresh(account.id)
+            XCTAssertEqual(model.accounts.first?.availableResets(at: now), expected)
+        }
+        model.accounts[0].resets = resets
+        model.readStatus = { _ in throw ProviderError.failed("Synthetic failure") }
+        await model.refresh(account.id)
+        XCTAssertEqual(model.accounts.first?.availableResets(at: now), resets)
+    }
 }

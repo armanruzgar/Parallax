@@ -138,8 +138,9 @@ struct UsageAccount: Codable, Identifiable, Hashable, Sendable {
     var renewalEstimated: Bool?
     var resets: [LimitReset]?
 
+    /// Only Codex reports these. Older versions of Parallax also saved some for Claude accounts.
     func availableResets(at now: Date) -> [LimitReset] {
-        guard signedIn else { return [] }
+        guard signedIn, provider == .codex else { return [] }
         return (resets ?? []).filter { $0.expiresAt.map { $0 > now } ?? true }
     }
 
