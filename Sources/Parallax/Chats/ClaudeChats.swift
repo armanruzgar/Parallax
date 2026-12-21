@@ -176,6 +176,17 @@ struct Chat: Identifiable, Hashable, Sendable {
     var sidebarOrder: Date { Date(timeIntervalSince1970: sidebarOrderAt / 1000) }
 }
 
+/// One way a chat went on after it was continued separately in different spaces.
+struct ChatVersion: Identifiable, Equatable, Sendable {
+    /// The copies that have these messages, most recent first.
+    var copies: [ChatCopy]
+    /// Prompts and replies no other version has.
+    var ownMessages: Int
+
+    var id: URL { copies[0].namespace }
+    var lastActivity: Date { Date(timeIntervalSince1970: copies[0].lastActivityAt / 1000) }
+}
+
 /// What continuing a chat in a space will do.
 struct ChatTransfer: Sendable {
     enum Kind: Equatable, Sendable {
@@ -187,7 +198,7 @@ struct ChatTransfer: Sendable {
         case update
         /// The space doesn't have this chat yet.
         case add
-        /// Both copies have messages the other lacks. Only Continue Here replaces the space's copy, after backing it up.
+        /// The space's copy has messages the source lacks. Only Continue Here replaces it, after backing it up.
         case replaceDiverged
     }
 
@@ -218,9 +229,13 @@ struct ChatTransfer: Sendable {
     /// What Claude keeps about the earlier sessions, as JSON.
     var history: Data?
     var files: [ChatFile] = []
+    /// What the user can choose from. Empty unless the chat was continued separately and this is for Continue Here.
+    var versions: [ChatVersion] = []
+
+    var version: ChatVersion? { versions.first { $0.copies.contains { $0.isSameCopy(as: source) } } }
 
     func needsReconfirmation(after old: ChatTransfer, blockers: [pid_t]) -> Bool {
-        (kind == .replaceDiverged && old.kind != .replaceDiverged) || !blockers.isEmpty
+        (kind == .replaceDiverged && old.kind != .replaceDiverged) || (!versions.isEmpty && old.versions.isEmpty) || !blockers.isEmpty
     }
 }
 
@@ -239,6 +254,7 @@ enum ChatError: LocalizedError {
     case unreadableTarget
     case conflictingTranscripts
     case continuedSeparately(String)
+    case versionGone
 
     var errorDescription: String? {
         switch self {
@@ -249,7 +265,8 @@ enum ChatError: LocalizedError {
         case .clearedInTarget: "This chat was cleared in that account and has no new messages yet. Send one in it there first, or continue it in another account."
         case .conflictingTranscripts: "This chat has two different message files in one Claude space, so Parallax left it alone."
         case .unreadableTarget: "The destination has an unreadable or unsupported chat record, so it was left untouched."
-        case .continuedSeparately(let space): "This chat was continued separately in another account, so \(space)'s copy was left unchanged. Use Continue Here on the Chats page to replace it with the most recent copy."
+        case .continuedSeparately(let space): "This chat was continued separately in another account, so \(space)'s copy was left unchanged. Use Continue Here on the Chats page to choose which version to keep."
+        case .versionGone: "The version you chose is no longer there. Choose Continue Here again to see the ones that are."
         }
     }
 }
@@ -257,7 +274,7 @@ enum ChatError: LocalizedError {
 /// What earlier carry-overs found. Deleting it only causes a full re-check and repeats alerts about old problems.
 struct ChatSyncCache: Codable, Equatable, Sendable {
     /// Bump when prepare, apply, or normalization decisions change.
-    static let logicVersion = 8
+    static let logicVersion = 9
     static let currentVersion: String? = (Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String)
         .map { "\(logicVersion)-\($0)" }
     var version = ChatSyncCache.currentVersion ?? ""
@@ -1090,8 +1107,14 @@ enum ClaudeChats {
         return message
     }
 
+    /// A copy with its messages, ready to compare.
+    private struct ReadCopy { var copy: ChatCopy; var transcript: Data; var url: URL? }
+
+    /// Works out what carrying `chat` into `target` would write, without changing anything. `choosing` also lists the
+    /// versions of a chat that was continued separately, and `keeping` is a copy of the one the user chose.
     static func prepare(chat: Chat, target: SpaceFolders, spaces: [SpaceFolders], targetNamespace: URL? = nil,
-                        projectFolders: [UUID: [URL]] = [:], read: (URL) throws -> Data = { try Data(contentsOf: $0) }) throws -> ChatTransfer {
+                        projectFolders: [UUID: [URL]] = [:], choosing: Bool = false, keeping: ChatCopy? = nil,
+                        read: (URL) throws -> Data = { try Data(contentsOf: $0) }) throws -> ChatTransfer {
         func isDestination(_ copy: ChatCopy) -> Bool {
             copy.spaceID == target.spaceID && (targetNamespace == nil || copy.namespace == targetNamespace)
         }
@@ -1126,23 +1149,64 @@ enum ClaudeChats {
             shared[key] = uses[key, default: 0] > 0 ? value : nil
             return try value.get()
         }
+        /// The copies in this one's session, starting with this one.
+        func inSession(of copy: ChatCopy) -> [ChatCopy] {
+            [copy] + copies.filter { $0.cliSessionID == copy.cliSessionID && !$0.isSameCopy(as: copy) }
+        }
+        /// Every copy in a session went through the same earlier ones, but older versions of Parallax didn't carry them,
+        /// so take the fullest list first.
+        func sessionsBefore(_ copy: ChatCopy) -> [String] {
+            let lists = inSession(of: copy).map(\.earlierSessions)
+            return unique((lists.max { $0.count < $1.count } ?? []) + lists.joined())
+        }
+        /// Whether a copy has messages that would be lost if `other` replaced it.
+        func hasOwnMessages(_ item: ReadCopy, beyond other: ReadCopy) -> Bool {
+            let (copy, session) = (item.copy, other.copy.cliSessionID)
+            /// A session's messages in one space, read like the two copies being compared.
+            func messages(of session: String, in space: UUID) -> [Data] {
+                nativeTranscripts(cliSessionID: session, in: folders[space] ?? []).compactMap {
+                    try? normalizedTranscript(read($0), cwds: copy.transcriptCwds.union(other.copy.transcriptCwds))
+                }
+            }
+            if !hasPrefix(other.transcript, item.transcript), holdsOwnMessages(item.transcript, beyond: other.transcript) {
+                // Clearing or rewinding a chat starts a new session. The copy may just be in one the other has left.
+                let left = sessionsBefore(other.copy).contains(copy.cliSessionID) && spaces.contains { space in
+                    space.spaceID != copy.spaceID && messages(of: copy.cliSessionID, in: space.spaceID)
+                        .contains { !holdsOwnMessages(item.transcript, beyond: $0) }
+                }
+                if !left { return true }
+            }
+            // The copy's space may have been in the other's session before, and added to it.
+            return copy.cliSessionID != session && messages(of: session, in: copy.spaceID).contains { holdsOwnMessages($0, beyond: other.transcript) }
+        }
+        /// The copy to carry over: the first one, unless the second has all its messages and more.
+        func better(_ first: ReadCopy, _ second: ReadCopy) -> ReadCopy {
+            var first = first
+            if first.transcript == second.transcript {
+                if second.copy.cwd == first.copy.cwd, second.copy.approvals.trusted, !first.copy.approvals.trusted {
+                    first.copy.approvals = second.copy.approvals
+                }
+                return first
+            }
+            if first.copy.cliSessionID == second.copy.cliSessionID, hasPrefix(second.transcript, first.transcript) { return second }
+            if hasOwnMessages(first, beyond: second) { return first }
+            // Without new messages on either side, the one that was rewound from the other's session is further along.
+            let wentOn = sessionsBefore(second.copy).contains(first.copy.cliSessionID)
+            return wentOn || hasOwnMessages(second, beyond: first) ? second : first
+        }
         var existingTranscript: (url: URL, data: Result<Data, Error>)?
         var existingError: Error?
-        var selected: (copy: ChatCopy, transcript: Data, url: URL)?
+        var newest: ReadCopy?
+        var readable: [ReadCopy] = []
         var unreadable: Error = ChatError.transcriptMissing
-        // Prefer compatible extensions; use activity time to choose between divergent copies.
         for copy in copies {
             do {
                 guard let space = spaces.first(where: { $0.spaceID == copy.spaceID }),
                       let found = try transcriptSource(for: copy, in: space, projectFolders: folders[copy.spaceID], normalized: normalized) else { throw ChatError.transcriptMissing }
                 if copy == existing { existingTranscript = found }
-                let transcript = try found.data.get()
-                if selected == nil || (transcript.count > selected!.transcript.count && hasPrefix(transcript, selected!.transcript)) {
-                    selected = (copy, transcript, found.url)
-                } else if transcript == selected!.transcript && copy.cwd == selected!.copy.cwd
-                            && copy.approvals.trusted && !selected!.copy.approvals.trusted {
-                    selected?.copy.approvals = copy.approvals
-                }
+                let item = ReadCopy(copy: copy, transcript: try found.data.get(), url: found.url)
+                newest = newest.map { better($0, item) } ?? item
+                if choosing || keeping != nil { readable.append(item) }
             } catch {
                 if copy == existing { existingError = error }
                 // A damaged target can be repaired; never silently downgrade the newest source.
@@ -1150,7 +1214,13 @@ enum ClaudeChats {
                 unreadable = error
             }
         }
-        guard let (source, sourceTranscript, sourceURL) = selected else { throw unreadable }
+        guard let newest else { throw unreadable }
+        var chosen = newest
+        if let keeping {
+            guard let kept = readable.first(where: { $0.copy.isSameCopy(as: keeping) }) else { throw ChatError.versionGone }
+            chosen = readable.reduce(kept, better)
+        }
+        let (source, sourceTranscript) = (chosen.copy, chosen.transcript)
         let sourceRecord = try? Data(contentsOf: source.namespace.appendingPathComponent(source.sessionID + ".json"))
         if let error = existingError as? ChatError {
             if case .conflictingTranscripts = error { throw error }
@@ -1173,17 +1243,16 @@ enum ClaudeChats {
         transfer.sourceRecord = sourceRecord
         transfer.titleCopy = chat.chosenTitle(source: source, destination: existing)
         transfer.marks = Array(Set(copies.flatMap(\.marks))).sorted()
-        transfer.sourceTranscript = sourceURL
-        transfer.cloneSources = [sourceURL] + uses.keys.map(\.url).filter { $0 != sourceURL }.sorted { $0.path < $1.path }
-        transfer.lastActivityAt = copies[0].lastActivityAt
+        transfer.sourceTranscript = chosen.url
+        transfer.cloneSources = [chosen.url].compactMap { $0 } + uses.keys.map(\.url).filter { $0 != chosen.url }.sorted { $0.path < $1.path }
+        // From now on, a version the user chose is the most recent one.
+        transfer.lastActivityAt = copies[0].lastActivityAt + (source.isSameCopy(as: newest.copy) ? 0 : 1)
+        if choosing { transfer.versions = versions(among: readable, hasOwnMessages: hasOwnMessages) }
         transfer.sidebarOrderAt = chat.sidebarOrderAt
         transfer.lineage = existing.flatMap { $0.lineage.present ? $0.lineage : nil }
             ?? (copies.filter { !$0.imported } + copies).first { $0.lineage.json != nil }?.lineage ?? ChatLineage()
-        // Every copy in the source's session went through the same earlier ones, but older versions of Parallax didn't
-        // carry them, so take the fullest list first.
-        let sameSession = [source] + copies.filter { $0.cliSessionID == source.cliSessionID && !$0.isSameCopy(as: source) }
-        let lists = sameSession.map(\.earlierSessions)
-        let earlier = unique((lists.max { $0.count < $1.count } ?? []) + lists.joined())
+        let sameSession = inSession(of: source)
+        let earlier = sessionsBefore(source)
         func addSessions(cwd: String) {
             transfer.earlierSessions = earlier
             guard transfer.approvals.trusted,
@@ -1223,29 +1292,24 @@ enum ClaudeChats {
             return transfer
         }
         transfer.extendsTarget = targetTranscript.map { hasPrefix(sourceTranscript, $0) } ?? false
-        /// This session's messages in one space, read like the two copies being compared.
-        func messages(of session: String, in space: UUID) -> [Data] {
-            nativeTranscripts(cliSessionID: session, in: folders[space] ?? []).compactMap {
-                try? normalizedTranscript(read($0), cwds: source.transcriptCwds.union(existing.transcriptCwds))
-            }
-        }
-        var diverged = false
-        if let targetTranscript, !transfer.extendsTarget, holdsOwnMessages(targetTranscript, beyond: sourceTranscript) {
-            // Clearing or rewinding a chat starts a new session. The destination may just be in one the source has left.
-            let left = earlier.contains(existing.cliSessionID) && spaces.contains { space in
-                space.spaceID != target.spaceID && messages(of: existing.cliSessionID, in: space.spaceID)
-                    .contains { !holdsOwnMessages(targetTranscript, beyond: $0) }
-            }
-            diverged = !left
-        }
-        if !diverged, existing.cliSessionID != source.cliSessionID {
-            // The destination may have been in the source's session before, and added to it.
-            diverged = messages(of: source.cliSessionID, in: target.spaceID).contains { holdsOwnMessages($0, beyond: sourceTranscript) }
-        }
-        transfer.kind = diverged ? .replaceDiverged : .update
+        let replaced = ReadCopy(copy: existing, transcript: targetTranscript ?? Data())
+        transfer.kind = hasOwnMessages(replaced, beyond: chosen) ? .replaceDiverged : .update
         addSessions(cwd: source.cwd)
         transfer.history = history(of: sameSession.filter { transfer.extendsTarget || !isDestination($0) })
         return transfer
+    }
+
+    /// The copies whose messages no other copy has all of, grouped by what they say. Nothing if that leaves no choice.
+    private static func versions(among copies: [ReadCopy], hasOwnMessages: (ReadCopy, ReadCopy) -> Bool) -> [ChatVersion] {
+        var groups: [[ReadCopy]] = []
+        for copy in copies where !copies.contains(where: { hasOwnMessages($0, copy) && !hasOwnMessages(copy, $0) }) {
+            if let same = groups.firstIndex(where: { !hasOwnMessages(copy, $0[0]) }) { groups[same].append(copy) } else { groups.append([copy]) }
+        }
+        guard groups.count > 1 else { return [] }
+        return groups.indices.map { index in
+            let counts = groups.indices.filter { $0 != index }.map { countMessages(groups[index][0].transcript, beyond: groups[$0][0].transcript) }
+            return ChatVersion(copies: groups[index].map(\.copy), ownMessages: max(1, counts.min() ?? 0))
+        }
     }
 
     // What describes a chat's earlier sessions, and what describes the messages of the current one.
@@ -1345,17 +1409,40 @@ enum ClaudeChats {
         if !copied { try? manager.removeItem(at: temporary) }
     }
 
-    private static func holdsOwnMessages(_ target: Data, beyond source: Data) -> Bool {
+    /// The lines of a transcript after the ones it shares with another.
+    private static func ownLines(_ target: Data, beyond source: Data) -> ArraySlice<Range<Data.Index>> {
         let targetLines = lineRanges(target)
         let sourceLines = lineRanges(source)
         var shared = 0
         while shared < min(targetLines.count, sourceLines.count), target[targetLines[shared]] == source[sourceLines[shared]] { shared += 1 }
-        return targetLines.dropFirst(shared).contains { range in
+        return targetLines.dropFirst(shared)
+    }
+
+    private static func holdsOwnMessages(_ target: Data, beyond source: Data) -> Bool {
+        ownLines(target, beyond: source).contains { range in
             autoreleasepool {
                 guard let entry = jsonObject(target[range]), let type = entry["type"] as? String else { return false }
                 return (type == "user" || type == "assistant") && entry["isSidechain"] as? Bool != true
             }
         }
+    }
+
+    /// Counts prompts and replies the way Claude shows them: a reply and its tool results take many lines.
+    private static func countMessages(_ target: Data, beyond source: Data) -> Int {
+        var count = 0
+        var replying = false
+        for range in ownLines(target, beyond: source) {
+            autoreleasepool {
+                guard let entry = jsonObject(target[range]), entry["isSidechain"] as? Bool != true, entry["isMeta"] as? Bool != true else { return }
+                let blocks = (entry["message"] as? [String: Any])?["content"] as? [[String: Any]]
+                switch entry["type"] as? String {
+                case "user" where blocks?.allSatisfy({ $0["type"] as? String == "tool_result" }) != true: (count, replying) = (count + 1, false)
+                case "assistant" where !replying: (count, replying) = (count + 1, true)
+                default: break
+                }
+            }
+        }
+        return count
     }
 
     private static func mergeOwnKeys(_ destination: [String: Any], into record: inout [String: Any], transfer: ChatTransfer) {

@@ -129,7 +129,7 @@ struct ChatsView: View {
                 var transfer = try await model.prepareContinue(chat, in: spaceID)
                 guard selectedChatID == chatID else { return }
                 model.refreshRunning()
-                if transfer.kind == .upToDate, model.running[spaceID] != nil {
+                if transfer.kind == .upToDate, transfer.versions.isEmpty, model.running[spaceID] != nil {
                     model.show(spaceID)
                     hint = "\(spaceName(spaceID)) already has this chat and is open. Select it in Claude's sidebar; Parallax can't pick a chat inside a running Claude."
                 } else {
@@ -155,13 +155,24 @@ private struct ContinueSheet: View {
 
     private var target: Space? { model.claudeSpaces.first { $0.space.id == transfer.targetSpaceID }?.space }
     private var sourceName: String { model.claudeSpaces.first { $0.space.id == transfer.source.spaceID }?.space.name ?? "the other space" }
+    private var chat: Chat? { model.chats.first { $0.id == transfer.chatID } }
     private var blocking: [ClaudeBlocker] { model.instancesBlocking(transfer) }
 
     var body: some View {
         let confirmed = blocking
         VStack(alignment: .leading, spacing: 14) {
             Text("Continue in \(target?.name ?? "space")").font(.title2.weight(.semibold))
-            if let title = model.chats.first(where: { $0.id == transfer.chatID })?.title { Text(title).font(.headline) }
+            if let title = chat?.title { Text(title).font(.headline) }
+            if !transfer.versions.isEmpty {
+                Text("This chat was continued separately in different spaces. Choose the version to go on with:")
+                    .fixedSize(horizontal: false, vertical: true)
+                Picker("Version", selection: Binding(get: { transfer.version?.id }, set: { choose($0) })) {
+                    ForEach(transfer.versions) { Text(describe($0)).tag(Optional($0.id)) }
+                }
+                .pickerStyle(.radioGroup)
+                .labelsHidden()
+                .disabled(working)
+            }
             Text(explanation).fixedSize(horizontal: false, vertical: true)
             if !blocking.isEmpty {
                 Label("Claude will be quit in \(blocking.map(\.name).joined(separator: " and ")) so its files can be updated safely. Finish any reply in progress first.",
@@ -191,15 +202,40 @@ private struct ContinueSheet: View {
         .frame(width: 480)
     }
 
+    private func describe(_ version: ChatVersion) -> String {
+        let holders = Set(version.copies.map(\.spaceID))
+        let names = model.claudeSpaces.map(\.space).filter { holders.contains($0.id) }.map(\.name).joined(separator: ", ")
+        let used = version.lastActivity.formatted(date: .abbreviated, time: .shortened)
+        return "\(names): last used \(used), \(countText(version.ownMessages, "message")) of its own"
+    }
+
     private var explanation: String {
         let name = target?.name ?? "this space"
         return switch transfer.kind {
+        case .upToDate where !transfer.versions.isEmpty, .updateMetadata where !transfer.versions.isEmpty:
+            "\(name) already has this version. Claude opens with it."
         case .upToDate: "\(name) already has the latest messages. Claude opens with this chat."
         case .updateMetadata: "\(name) already has the latest messages. Its name, approvals and other details are brought up to date, then Claude opens with it."
         case .add: "The chat and its accepted approvals are copied from \(sourceName) into \(name), then Claude opens with it. Previously unconfirmed imports still need approval in Claude."
         case .update: "\(name) has an older copy. It's updated with the newer messages from \(sourceName), then Claude opens with it."
         case .replaceDiverged:
-            "This chat was continued separately in both spaces. \(name)'s copy is replaced with the more recent one from \(sourceName). The replaced copy is saved in Parallax/ChatBackups."
+            "\(name)'s own version is replaced with the one from \(sourceName), then Claude opens with it. The replaced version is saved in Parallax/ChatBackups."
+        }
+    }
+
+    private func choose(_ id: URL?) {
+        guard let chat, let version = transfer.versions.first(where: { $0.id == id }) else { return }
+        working = true
+        Task {
+            defer { working = false }
+            do {
+                var chosen = try await model.prepareContinue(chat, in: transfer.targetSpaceID, version: version.copies[0])
+                chosen.transcript = Data()
+                transfer = chosen
+            } catch {
+                model.report(error.localizedDescription)
+                dismiss()
+            }
         }
     }
 
@@ -217,12 +253,12 @@ private struct ContinueSheet: View {
             guard !model.terminationRequested else { return }
             // Re-read after confirmation and quitting: either account may have changed.
             await model.reloadChats()
-            guard let chat = model.chats.first(where: { $0.id == transfer.chatID }) else {
+            guard let chat else {
                 model.report("This chat is no longer in any Claude space. It may have been deleted or archived in Claude.")
                 dismiss(); return
             }
             do {
-                var fresh = try await model.prepareContinue(chat, in: transfer.targetSpaceID)
+                var fresh = try await model.prepareContinue(chat, in: transfer.targetSpaceID, version: transfer.versions.isEmpty ? nil : transfer.source)
                 model.refreshRunning()
                 if fresh.needsReconfirmation(after: transfer, blockers: model.instancesBlocking(fresh).map { $0.instance.processIdentifier }) {
                     fresh.transcript = Data()

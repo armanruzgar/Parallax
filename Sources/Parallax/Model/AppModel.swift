@@ -1043,11 +1043,13 @@ final class AppModel {
         loadingChats = false
     }
 
-    func prepareContinue(_ chat: Chat, in spaceID: UUID) async throws -> ChatTransfer {
+    /// `version` is the one the user chose, for a chat that was continued separately in different spaces.
+    func prepareContinue(_ chat: Chat, in spaceID: UUID, version: ChatCopy? = nil) async throws -> ChatTransfer {
         let folders = claudeSpaces.map { ClaudeChats.folders(for: $0.space) }
         guard let target = folders.first(where: { $0.spaceID == spaceID }) else { throw ChatError.transcriptMissing }
         return try await Task.detached {
-            try ClaudeChats.prepare(chat: chat, target: target, spaces: folders, targetNamespace: ClaudeChats.primaryNamespace(in: target))
+            try ClaudeChats.prepare(chat: chat, target: target, spaces: folders, targetNamespace: ClaudeChats.primaryNamespace(in: target),
+                                    choosing: true, keeping: version)
         }.value
     }
 

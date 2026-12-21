@@ -568,4 +568,33 @@ final class OpenFlowTests: ChatFixture {
         fresh.kind = .replaceDiverged
         XCTAssertTrue(fresh.needsReconfirmation(after: transfer, blockers: []))
     }
+
+    @MainActor
+    func testContinueHereWithAChosenVersion() async throws {
+        let a = space("A"), b = space("B")
+        try writeNativeChat(in: a, lines: [line("user", "hi"), line("user", "from A")], lastActivity: 100)
+        try writeNativeChat(in: b, lines: [line("user", "hi"), line("user", "from B")], lastActivity: 200)
+        let replaced = try Data(contentsOf: native(b))
+        let model = try model([a, b])
+        var opened: [URL?] = []
+        model.openInstance = { _, _, url in opened.append(url); return .current }
+        await model.reloadChats()
+        let chat = try XCTUnwrap(model.chats.first)
+        let offered = try await model.prepareContinue(chat, in: b.spaceID)
+        XCTAssertEqual(offered.kind, .upToDate)
+        XCTAssertEqual(offered.versions.count, 2)
+        let chosen = try await model.prepareContinue(chat, in: b.spaceID, version: offered.versions[1].copies[0])
+        XCTAssertEqual(chosen.kind, .replaceDiverged)
+        XCTAssertTrue(chosen.needsReconfirmation(after: offered, blockers: []), "Something would be replaced now")
+        var plain = offered
+        plain.versions = []
+        XCTAssertTrue(offered.needsReconfirmation(after: plain, blockers: []), "There's a choice now")
+        XCTAssertFalse(offered.needsReconfirmation(after: offered, blockers: []))
+        await model.continueChat(chosen)
+        XCTAssertNil(model.notice)
+        XCTAssertEqual(opened, [ClaudeChats.continueURL(chatID: chatID)])
+        XCTAssertEqual(try Data(contentsOf: native(b)), try Data(contentsOf: native(a)))
+        let saved = root.appendingPathComponent("support/ChatBackups")
+        XCTAssertTrue(try FileManager.default.subpathsOfDirectory(atPath: saved.path).contains { (try? Data(contentsOf: saved.appendingPathComponent($0))) == replaced })
+    }
 }

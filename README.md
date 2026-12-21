@@ -77,7 +77,7 @@ A space is a separate copy of an app with its own sign-in and data. Open as many
 - Copying shows progress and can be stopped. It stops between chats, so a chat is never left half-copied.
 - Anything that would be replaced or deleted is backed up first. Parallax only deletes or archives a chat you deleted or archived in another space.
 - A chat that can't be carried over raises an alert once, also after a restart. It stays listed under **Last carry-over** on the Claude page until it's solved.
-- A chat continued separately in two accounts is reported and left alone. **Continue Here** replaces it with the most recent copy after saving a backup.
+- A chat continued separately in two accounts is reported and left alone. **Continue Here** then lists each version, with when it was last used and how many messages only it has, and goes on with the one you choose. A version that gets replaced is backed up first.
 - After you install a new version of Parallax, the first open of each Claude space checks every chat once. That can take a minute with a very large history; after that, opens take about a second.
 
 ## Install
@@ -127,7 +127,7 @@ The **Storage** page shows how much each space uses (VM image, chats, build cach
 - **"Claude is also open without a space."** Claude reopened on its own, usually after updating itself or after a restart, so it shows Claude's default account. Quit it and open your space from Parallax.
 - **Nothing happens after Google sign-in in a Claude space.** The sign-in link went to another Claude window. Open the space from Parallax and choose **Quit Other Claude Windows and Open**, sign in, then open your other spaces again.
 - **"Claude is still open in …"** Claude asked you to confirm quitting, or is waiting for its running Code sessions to finish. Answer it in Claude, then open the space again.
-- **"This chat was continued separately in another account."** Use **Continue Here** on the Chats page to choose which copy to keep. The other copy is backed up.
+- **"This chat was continued separately in another account."** Use **Continue Here** on the Chats page to choose the version to go on with. If it replaces the space's own version, that one is backed up.
 - **"Open Claude Code once in …"** That space hasn't been signed in to, or its Code tab hasn't been opened yet.
 - **"… needs an absolute folder path."** Fix the space's folder settings in **Edit Space**.
 - **"state.json was changed by another copy of Parallax."** Quit the other copy and reopen Parallax.
