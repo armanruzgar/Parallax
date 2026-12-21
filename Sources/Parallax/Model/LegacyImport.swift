@@ -81,7 +81,7 @@ enum LegacyImport {
             let appFolder = URL(fileURLWithPath: base, isDirectory: true)
                 .appendingPathComponent(".parallax/Applications", isDirectory: true)
                 .appendingPathComponent(old.storageID.uuidString.lowercased(), isDirectory: true)
-            let kind = kind(preset: old.preset, name: old.displayName, bundleID: old.bundleIdentifier)
+            let kind = kind(preset: old.preset, bundleID: old.bundleIdentifier, path: old.appPath)
             var app = ManagedApp(
                 id: old.id, name: old.displayName, path: old.appPath, bundleID: old.bundleIdentifier,
                 kind: kind, dataFolder: appFolder.path
@@ -105,7 +105,7 @@ enum LegacyImport {
         }
     }
 
-    private static func kind(preset: String?, name: String, bundleID: String?) -> AppKind {
+    private static func kind(preset: String?, bundleID: String?, path: String) -> AppKind {
         switch preset {
         case "claude": .claude
         case "codex": .codex
@@ -113,7 +113,7 @@ enum LegacyImport {
         case "visualStudioCode": .vscode
         case "firefox": .firefox
         case "custom": .other
-        default: AppKind.detect(name: name, bundleID: bundleID)
+        default: AppKind.detect(bundleID: bundleID, bundleURL: URL(fileURLWithPath: path))
         }
     }
 
@@ -133,7 +133,14 @@ enum LegacyImport {
         if ownership["codexHome"] == "generated" { keys.insert("CODEX_HOME") }
         let generatedClaudeConfig = folder.appendingPathComponent("UserData/ClaudeConfig").path
         if LaunchText.environment(text).values["CLAUDE_CONFIG_DIR"] == generatedClaudeConfig { keys.insert("CLAUDE_CONFIG_DIR") }
-        return keys.isEmpty ? text.trimmingCharacters(in: .whitespacesAndNewlines) : LaunchText.removingEnvironment(keys, from: text)
+        let cleaned = keys.isEmpty ? text.trimmingCharacters(in: .whitespacesAndNewlines) : LaunchText.removingEnvironment(keys, from: text)
+        return cleaned.components(separatedBy: "\n").map { line in
+            guard let equals = line.firstIndex(of: "=") else { return line }
+            let value = String(line[line.index(after: equals)...])
+            guard value.count >= 2, let first = value.first, first == value.last, first == "\"" || first == "'" else { return line }
+            let outer = first == "'" ? "\"" : "'"
+            return String(line[...equals]) + outer + value + outer
+        }.joined(separator: "\n")
     }
 
     static func sharedCodexAppStorageIDs(_ data: Data) -> Set<String> {

@@ -30,28 +30,29 @@ final class HousekeepingTests: XCTestCase {
         let recent = try folder("ChatBackups/\(stamp(now - 2 * day))-local_b-1234abcd")
         let unstamped = try folder("ChatBackups/keep-me", modified: now - 100 * day)
 
-        XCTAssertEqual(Housekeeping.pruneBackups(in: backups, now: now), 1)
+        try Data(repeating: 1, count: 20_000).write(to: old.appendingPathComponent("backup"))
+        XCTAssertGreaterThan(Housekeeping.pruneBackups(in: backups, now: now), 0)
         XCTAssertFalse(FileManager.default.fileExists(atPath: old.path))
         XCTAssertTrue(FileManager.default.fileExists(atPath: recent.path))
         XCTAssertTrue(FileManager.default.fileExists(atPath: unstamped.path))
     }
 
-    func testStaleBuildCachesAreRemovedAndRecentlyBuiltOnesKept() throws {
+    func testStaleBuildCachesAreRemovedAndRecentlyBuiltOnesKept() async throws {
         let userData = root.appendingPathComponent("UserData")
         // Deepest first: creating a folder updates its parent's date.
-        try folder("UserData/simulator-builds/aaa/DerivedData", modified: now - 30 * day)
+        _ = try folder("UserData/simulator-builds/aaa/DerivedData", modified: now - 30 * day)
         let stale = try folder("UserData/simulator-builds/aaa", modified: now - 30 * day)
         // The project folder itself is old, but a build log below it is fresh.
-        try folder("UserData/simulator-builds/bbb/DerivedData/Logs", modified: now - day)
-        try folder("UserData/simulator-builds/bbb/DerivedData", modified: now - 30 * day)
+        _ = try folder("UserData/simulator-builds/bbb/DerivedData/Logs", modified: now - day)
+        _ = try folder("UserData/simulator-builds/bbb/DerivedData", modified: now - 30 * day)
         let used = try folder("UserData/simulator-builds/bbb", modified: now - 30 * day)
 
-        XCTAssertEqual(Housekeeping.pruneCaches(userData: [userData, root.appendingPathComponent("Missing")], now: now), 1)
+        _ = await Housekeeping.pruneCaches(userData: [userData, root.appendingPathComponent("Missing")], now: now, isClosed: { _ in true })
         XCTAssertFalse(FileManager.default.fileExists(atPath: stale.path))
         XCTAssertTrue(FileManager.default.fileExists(atPath: used.path))
     }
 
-    func testIdleVMImageIsRemovedAndRecentlyRunOneKept() throws {
+    func testIdleVMImageIsRemovedAndRecentlyRunOneKept() async throws {
         func bundle(_ space: String, diskUsed: Date) throws -> URL {
             let url = try folder("\(space)/UserData/vm_bundles/claudevm.bundle")
             let disk = url.appendingPathComponent("rootfs.img")
@@ -64,12 +65,12 @@ final class HousekeepingTests: XCTestCase {
         let active = try bundle("B", diskUsed: now - day)
 
         let spaces = ["A", "B"].map { root.appendingPathComponent("\($0)/UserData") }
-        XCTAssertEqual(Housekeeping.pruneCaches(userData: spaces, now: now), 1)
+        _ = await Housekeeping.pruneCaches(userData: spaces, now: now, isClosed: { _ in true })
         XCTAssertFalse(FileManager.default.fileExists(atPath: idle.path))
         XCTAssertTrue(FileManager.default.fileExists(atPath: active.path))
     }
 
-    func testMeasureSplitsSpaceIntoPartsAndRemovingVMImageKeepsChats() throws {
+    func testMeasureSplitsSpaceIntoPartsAndRemovingVMImageKeepsChats() async throws {
         func file(_ path: String, bytes: Int) throws {
             let url = root.appendingPathComponent(path)
             try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
@@ -88,14 +89,14 @@ final class HousekeepingTests: XCTestCase {
         XCTAssertGreaterThanOrEqual(before.other, 20_000)
         XCTAssertEqual(before.total, before.vmImage + before.chats + before.buildCaches + before.other)
 
-        try Housekeeping.removeVMImage(folder: space)
+        try await Housekeeping.removeVMImage(userData: space.appendingPathComponent("UserData"), isClosed: { _ in true })
         let after = SpaceStorage.measure(spaceID: id, folder: space)
         XCTAssertEqual(after.vmImage, 0)
         XCTAssertEqual(after.chats, before.chats)
         XCTAssertTrue(FileManager.default.fileExists(atPath: space.appendingPathComponent("UserData/vm_bundles").path))
     }
 
-    func testIdenticalFilesInClosedSpacesBecomeClonesAndOthersAreLeftAlone() throws {
+    func testIdenticalFilesInClosedSpacesBecomeClonesAndOthersAreLeftAlone() async throws {
         let size = 300_000
         func file(_ path: String, byte: UInt8, modified: Date) throws -> URL {
             let url = root.appendingPathComponent(path)
@@ -115,7 +116,7 @@ final class HousekeepingTests: XCTestCase {
         try Data([1]).write(to: small)
 
         let spaces = ["A", "B", "C"].map { root.appendingPathComponent("\($0)/UserData") }
-        let freed = Housekeeping.shareIdenticalFiles(userData: spaces, idle: Array(spaces.dropFirst()), now: now)
+        let freed = await Housekeeping.shareIdenticalFiles(userData: spaces, configs: spaces.map { $0.appendingPathComponent("ClaudeConfig") }, now: now, isClosed: { $0.path.contains("/B/") || $0.path.contains("/C/") })
 
         XCTAssertEqual(freed, Int64(2 * size))
         let original = try XCTUnwrap(Housekeeping.firstBlock(open))
@@ -134,10 +135,11 @@ final class HousekeepingTests: XCTestCase {
         let leftovers = try FileManager.default.subpathsOfDirectory(atPath: root.path).filter { $0.hasSuffix(".tmp") }
         XCTAssertEqual(leftovers, [])
         // Nothing left to do the second time.
-        XCTAssertEqual(Housekeeping.shareIdenticalFiles(userData: spaces, idle: Array(spaces.dropFirst()), now: now), 0)
+        let again = await Housekeeping.shareIdenticalFiles(userData: spaces, configs: spaces.map { $0.appendingPathComponent("ClaudeConfig") }, now: now, isClosed: { _ in true })
+        XCTAssertEqual(again, 0)
     }
 
-    func testFilesInOpenSpacesAreNeverReplaced() throws {
+    func testFilesInOpenSpacesAreNeverReplaced() async throws {
         func file(_ space: String) throws -> URL {
             let url = root.appendingPathComponent("\(space)/UserData/claude-code/1.0/claude")
             try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
@@ -147,7 +149,8 @@ final class HousekeepingTests: XCTestCase {
         }
         let a = try file("A"), b = try file("B")
         let spaces = ["A", "B"].map { root.appendingPathComponent("\($0)/UserData") }
-        XCTAssertEqual(Housekeeping.shareIdenticalFiles(userData: spaces, idle: [], now: now), 0)
+        let freed = await Housekeeping.shareIdenticalFiles(userData: spaces, configs: [], now: now, isClosed: { _ in false })
+        XCTAssertEqual(freed, 0)
         XCTAssertNotEqual(Housekeeping.firstBlock(a), Housekeeping.firstBlock(b))
     }
 }

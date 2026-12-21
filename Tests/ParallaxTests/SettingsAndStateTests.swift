@@ -37,6 +37,51 @@ final class SettingsAndStateTests: ChatFixture {
     }
 
     @MainActor
+    func testDeletingNeverOpenedSpaces() throws {
+        for kind in [AppKind.claude, .other] {
+            let model = model()
+            let managed = app(kind)
+            model.apps = [managed]
+            let space = try XCTUnwrap(model.addSpace(to: managed.id, name: "Work", email: "", codexAccount: nil))
+            XCTAssertNoThrow(try model.deleteSpace(space.id, in: managed.id, moveDataToTrash: true))
+            XCTAssertTrue(model.apps[0].spaces.isEmpty)
+        }
+    }
+
+    @MainActor
+    func testStorageMeasuresCustomClaudeFolders() async throws {
+        let model = model()
+        let userData = root.appendingPathComponent("CustomData")
+        let config = root.appendingPathComponent("CustomConfig")
+        let image = userData.appendingPathComponent("vm_bundles/image")
+        try FileManager.default.createDirectory(at: image.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try Data(count: 1_000_000).write(to: image)
+        try FileManager.default.createDirectory(at: config.appendingPathComponent("projects"), withIntermediateDirectories: true)
+        try Data(count: 100_000).write(to: config.appendingPathComponent("projects/chat"))
+        var managed = app()
+        let space = Space(name: "Work", folder: root.appendingPathComponent("space").path,
+                          arguments: "--user-data-dir=\(userData.path)", environment: "CLAUDE_CONFIG_DIR=\(config.path)")
+        managed.spaces = [space]
+        model.apps = [managed]
+        await model.measureStorage()
+        let storage = try XCTUnwrap(model.storage[space.id])
+        XCTAssertGreaterThan(storage.vmImage, 0)
+        XCTAssertGreaterThan(storage.chats, 0)
+        XCTAssertGreaterThanOrEqual(storage.total, storage.vmImage + storage.chats)
+    }
+
+    @MainActor
+    func testStorageAcceptsDuplicateSpaceIDs() async {
+        let model = model()
+        var managed = app()
+        let space = Space(name: "Work", folder: root.path)
+        managed.spaces = [space, space]
+        model.apps = [managed]
+        await model.measureStorage()
+        XCTAssertNotNil(model.storage[space.id])
+    }
+
+    @MainActor
     func testSavedCodexAppKeepsSeparateHistory() {
         let model = model()
         let saved = app(.codex)
@@ -50,9 +95,10 @@ final class SettingsAndStateTests: ChatFixture {
             for argument in ["--user-data-dir", "--user-data-dir=", "--user-data-dir ''", "--user-data-dir=rel", "--extensions-dir --flag"] {
                 XCTAssertThrowsError(try LaunchPlanner.plan(app: app(kind), space: Space(name: "Test", folder: root.path, arguments: argument)))
             }
-            for environment in ["CLAUDE_CONFIG_DIR=", "CODEX_HOME=", "CLAUDE_CONFIG_DIR=\"~/x\"", "CLAUDE_CONFIG_DIR=rel"] {
+            for environment in ["CLAUDE_CONFIG_DIR=", "CODEX_HOME=", "CLAUDE_CONFIG_DIR=rel"] {
                 XCTAssertThrowsError(try LaunchPlanner.plan(app: app(kind), space: Space(name: "Test", folder: root.path, environment: environment)))
             }
+            XCTAssertNoThrow(try LaunchPlanner.plan(app: app(kind), space: Space(name: "Test", folder: root.path, environment: "CLAUDE_CONFIG_DIR=\"~/x\"")))
             for argument in ["--user-data-dir=~/ok", "-- --user-data-dir=x"] {
                 XCTAssertNoThrow(try LaunchPlanner.plan(app: app(kind), space: Space(name: "Test", folder: root.path, arguments: argument)))
             }
@@ -104,10 +150,10 @@ final class SettingsAndStateTests: ChatFixture {
             XCTAssertEqual(folders.sessions.deletingLastPathComponent().path, plan.arguments.optionValue(LaunchPlanner.userDataOptions))
             XCTAssertEqual(folders.config.path, plan.environment["CLAUDE_CONFIG_DIR"])
         }
-        XCTAssertEqual(AppKind.detect(name: "Claude Code", bundleID: "com.apple.applet"), .other)
-        XCTAssertEqual(AppKind.detect(name: "CodexBar", bundleID: "com.example.codexbar"), .other)
-        XCTAssertEqual(AppKind.detect(name: "Preview", bundleID: "com.openai.codex.preview"), .codex)
-        XCTAssertEqual(AppKind.detect(name: "Preview", bundleID: "com.anthropic.claudefordesktop.preview"), .claude)
+        XCTAssertEqual(AppKind.detect(bundleID: "com.apple.applet"), .other)
+        XCTAssertEqual(AppKind.detect(bundleID: "com.example.codexbar"), .other)
+        XCTAssertEqual(AppKind.detect(bundleID: "com.openai.codex.preview"), .codex)
+        XCTAssertEqual(AppKind.detect(bundleID: "com.anthropic.claudefordesktop.preview"), .claude)
     }
 
     func testProcessArgumentsParseEnvironmentAndTruncation() throws {

@@ -42,7 +42,7 @@ enum LaunchPlanner {
         let values = LaunchText.environment(space.environment).values
         for key in ["CLAUDE_CONFIG_DIR", "CODEX_HOME", "XRE_PROFILE_PATH", "CODEX_ELECTRON_USER_DATA_PATH"] {
             if let value = values[key], !expandTilde(value, home: home).hasPrefix("/") {
-                problems.append("\(key) needs an absolute folder path without quotes.")
+                problems.append("\(key) needs an absolute folder path.")
             }
         }
         return problems
@@ -94,7 +94,7 @@ enum LaunchPlanner {
         for (key, value) in custom.values {
             environment[key] = ["CLAUDE_CONFIG_DIR", "CODEX_HOME", "XRE_PROFILE_PATH", "CODEX_ELECTRON_USER_DATA_PATH"].contains(key) ? expandTilde(value, home: home) : value
         }
-        for key in custom.unset { environment[key] = nil }
+        for key in custom.unset { environment[key] = parentEnvironment[key] == nil ? nil : "" }
 
         var folders: [String] = []
         var newInstance = true

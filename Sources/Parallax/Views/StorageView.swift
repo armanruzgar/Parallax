@@ -5,6 +5,7 @@ struct StorageView: View {
     @State private var measuring = false
     @State private var cleaning = false
     @State private var removingVM: Space?
+    @State private var freed: Int64?
 
     var body: some View {
         ScrollView {
@@ -21,18 +22,19 @@ struct StorageView: View {
                         Task {
                             cleaning = true
                             defer { cleaning = false }
-                            await model.cleanUpNow()
+                            freed = await model.cleanUpNow()
                         }
                     } label: {
                         Label("Clean Up Now", systemImage: "sparkles")
                     }
                     .disabled(cleaning)
+                    if let freed { Text(freed > 0 ? "Freed \(freed.formatted(.byteCount(style: .file)))" : "Nothing to clean up").font(.caption) }
                 }
 
                 HStack(spacing: 24) {
-                    Total(title: "All spaces", bytes: model.storage.values.reduce(0) { $0 + $1.total })
-                    Total(title: "VM images", bytes: model.storage.values.reduce(0) { $0 + $1.vmImage })
-                    Total(title: "Chat backups", bytes: model.backupStorage ?? 0)
+                    Total(title: "All spaces", bytes: model.backupStorage == nil ? nil : model.storage.values.reduce(0) { $0 + $1.total })
+                    Total(title: "VM images", bytes: model.backupStorage == nil ? nil : model.storage.values.reduce(0) { $0 + $1.vmImage })
+                    Total(title: "Chat backups", bytes: model.backupStorage)
                 }
 
                 ForEach(model.apps.filter { !$0.spaces.isEmpty }) { app in
@@ -73,11 +75,12 @@ struct StorageView: View {
 
 private struct Total: View {
     var title: String
-    var bytes: Int64
+    var bytes: Int64?
 
     var body: some View {
         VStack(alignment: .leading, spacing: 2) {
-            Text(bytes, format: .byteCount(style: .file)).font(.title2.monospacedDigit().weight(.semibold))
+            if let bytes { Text(bytes, format: .byteCount(style: .file)).font(.title2.monospacedDigit().weight(.semibold)) }
+            else { Text("Measuring…").font(.title2.weight(.semibold)) }
             Text(title).font(.caption).foregroundStyle(.secondary)
         }
     }

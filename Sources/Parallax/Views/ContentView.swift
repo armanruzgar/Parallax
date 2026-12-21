@@ -60,7 +60,7 @@ struct ContentView: View {
         }
         .disabled(model.syncingClaudeChats)
         .overlay(alignment: .bottom) {
-            if model.waitingForQuit || model.syncProgress != nil {
+            if model.waitingForQuit || model.syncProgress != nil || model.syncingClaudeChats {
                 HStack {
                     if model.waitingForQuit {
                         ProgressView().controlSize(.small)
@@ -71,6 +71,9 @@ struct ContentView: View {
                         Text("Carrying over chats… \(progress.done) of \(progress.total)")
                         Button("Stop") { model.stopSync() }
                             .help("Stop after the current chat and open the space")
+                    } else {
+                        ProgressView().controlSize(.small)
+                        Text("Checking chats…")
                     }
                 }
                 .padding()
@@ -93,12 +96,18 @@ struct ContentView: View {
         } message: { pending in
             if pending.firstSignIn {
                 Text("\(pending.space.name) isn't signed in. While another Claude window is open, the sign-in link opens there instead, so Claude will close in \(pending.quitting.joined(separator: ", ")) first."
-                     + (pending.pending.map { $0 > 0 && !pending.targetRunning ? " \($0) chats changed in your other spaces are carried over before it opens." : "" } ?? ""))
+                     + (pending.pending.map { $0 > 0 && !pending.targetRunning ? " \($0) \($0 == 1 ? "chat" : "chats") changed in your other spaces \($0 == 1 ? "is" : "are") carried over before it opens." : "" } ?? ""))
             } else {
-                Text((pending.pending.map { $0 > 0 ? "\($0) chats changed in your other spaces. " : "" } ?? "") + "Claude will be closed in \(pending.quitting.joined(separator: ", ")) so their files can be updated safely. Finish any reply in progress first. Replaced copies are backed up.")
+                Text((pending.pending.map { $0 > 0 ? "\($0) \($0 == 1 ? "chat" : "chats") changed in your other spaces. " : "" } ?? "") + "Claude will be closed in \(pending.quitting.joined(separator: ", ")) so their files can be updated safely. Finish any reply in progress first. Replaced copies are backed up.")
             }
         }
-        .alert("Parallax", isPresented: Binding(get: { model.notice != nil }, set: { if !$0 { model.notice = nil } })) {
+        .confirmationDialog("Restore saved spaces?", isPresented: Binding(get: { model.recoveryDate != nil }, set: { if !$0 { model.dismissRecovery() } }), titleVisibility: .visible) {
+            Button("Restore") { model.restoreState() }
+            Button("Not Now", role: .cancel) { model.dismissRecovery() }
+        } message: {
+            if let date = model.recoveryDate { Text("A saved copy is from \(date.formatted(date: .abbreviated, time: .shortened)).") }
+        }
+        .alert("Parallax", isPresented: Binding(get: { model.notice != nil && model.recoveryDate == nil }, set: { if !$0 { model.notice = nil } })) {
             Button("OK") { model.notice = nil; recoveredNotice = nil }
         } message: {
             Text(model.notice ?? "")

@@ -104,6 +104,9 @@ struct AppSpacesView: View {
                     ForEach(AppKind.allCases, id: \.self) { Text($0.label).tag($0) }
                 }
                 Button("Locate App…") { locate(app) }
+                if app.kind != .other && !(app.kind == .codex && app.sharedCodexHistory) {
+                    Button("Add Existing Folder…") { addExistingFolder(app) }
+                }
                 Button("Show Data Folder in Finder") {
                     NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: app.dataFolder)])
                 }
@@ -126,8 +129,8 @@ struct AppSpacesView: View {
             Button("Use \(kind.label)") { changeKind(kind, app: app) }
         } message: { kind in
             Text(app.kind == .claude
-                 ? "Its \(app.spaces.count) spaces will leave the Chats page, stop carrying chats and open without their own Claude Code settings folder until you switch back. Sign-ins and chats stay in their folders."
-                 : "Its \(app.spaces.count) spaces will open with \(kind.label) settings. Their data folders stay where they are; switch back to undo.")
+                 ? "Its \(app.spaces.count) \(app.spaces.count == 1 ? "space" : "spaces") will leave the Chats page, stop carrying chats and open without their own Claude Code settings folder until you switch back. Sign-ins and chats stay in their folders."
+                 : "Its \(app.spaces.count) \(app.spaces.count == 1 ? "space" : "spaces") will open with \(kind.label) settings. Their data folders stay where they are; switch back to undo.")
         }
     }
 
@@ -198,15 +201,43 @@ struct AppSpacesView: View {
         }
     }
 
+    private func addExistingFolder(_ app: ManagedApp) {
+        let panel = NSOpenPanel()
+        panel.canChooseFiles = false
+        panel.canChooseDirectories = true
+        let data = URL(fileURLWithPath: app.dataFolder, isDirectory: true)
+        let profiles = data.appendingPathComponent("Profiles", isDirectory: true)
+        panel.directoryURL = FileManager.default.fileExists(atPath: profiles.path) ? profiles : data
+        panel.prompt = "Add Folder"
+        guard panel.runModal() == .OK, let folder = panel.url else { return }
+        do { editing = try model.addExistingFolder(folder, to: app.id) }
+        catch { model.report(error.localizedDescription) }
+    }
+
     private func locate(_ app: ManagedApp) {
         let panel = NSOpenPanel()
         panel.directoryURL = URL(fileURLWithPath: "/Applications")
         panel.allowedContentTypes = [.application]
         panel.prompt = "Use This App"
         guard panel.runModal() == .OK, let url = panel.url else { return }
+        let bundle = Bundle(url: url)
+        let identifier = bundle?.bundleIdentifier
+        if let existing = model.apps.first(where: { $0.id != app.id && identifier != nil && $0.bundleID == identifier }) {
+            model.report("\(existing.name) is already in Parallax.")
+            return
+        }
+        if identifier != app.bundleID {
+            let name = (bundle?.object(forInfoDictionaryKey: "CFBundleDisplayName") as? String)
+                ?? (bundle?.object(forInfoDictionaryKey: "CFBundleName") as? String) ?? url.deletingPathExtension().lastPathComponent
+            let alert = NSAlert()
+            alert.messageText = "\(name) is a different app than \(app.name). \(app.spaces.count) \(app.spaces.count == 1 ? "space" : "spaces") will open with it instead."
+            alert.addButton(withTitle: "Use It Anyway")
+            alert.addButton(withTitle: "Cancel")
+            guard alert.runModal() == .alertFirstButtonReturn else { return }
+        }
         var updated = app
         updated.path = url.path
-        updated.bundleID = Bundle(url: url)?.bundleIdentifier
+        updated.bundleID = identifier
         model.updateApp(updated)
     }
 }

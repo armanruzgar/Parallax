@@ -7,13 +7,13 @@ body:
   - type: markdown
     attributes:
       value: |
-        Thanks for reporting a problem. Remove personal paths, profile names, environment values, account details, and other sensitive data.
+        Thanks for reporting a problem. Remove personal paths, space names, environment values, account details, and other sensitive data.
   - type: input
     id: version
     attributes:
       label: Parallax version
       description: Release version or commit SHA
-      placeholder: 0.1.0 or abc1234
+      placeholder: 2.0.0 or abc1234
     validations:
       required: true
   - type: input
@@ -43,7 +43,7 @@ body:
       description: Use synthetic names, paths, arguments, and environment values.
       placeholder: |
         1. Add an application…
-        2. Create a profile…
+        2. Create a space…
         3. Select…
     validations:
       required: true
@@ -67,5 +67,5 @@ body:
           required: true
         - label: I removed credentials, personal data, and sensitive paths.
           required: true
-        - label: This is not a security vulnerability.
+        - label: I will not post security problem details in public. To report one, I will open an issue that only says I would like to report a security problem.
           required: true

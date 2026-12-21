@@ -20,17 +20,31 @@ enum AppKind: String, Codable, CaseIterable, Sendable {
         }
     }
 
-    static func detect(name: String, bundleID: String?) -> AppKind {
+    static func detect(bundleID: String?, bundleURL: URL? = nil) -> AppKind {
         let bundle = bundleID?.lowercased() ?? ""
-        let name = name.lowercased()
         if bundle == "com.anthropic.claudefordesktop" || bundle.hasPrefix("com.anthropic.claudefordesktop.") { return .claude }
         if bundle == "com.openai.codex" || bundle.hasPrefix("com.openai.codex.") { return .codex }
         if bundle.hasPrefix("org.mozilla.") { return .firefox }
+        if bundle == "company.thebrowser.browser" { return .other }
         if ["com.microsoft.vscode", "com.microsoft.vscodeinsiders", "com.vscodium",
             "com.todesktop.230313mzl4w4u92", "com.exafunction.windsurf"].contains(bundle) { return .vscode }
-        if bundle == "company.thebrowser.browser" { return .other }
-        let chromium = ["chrome", "chromium", "brave", "edgemac", "vivaldi", "opera", "electron"]
-        if chromium.contains(where: { bundle.contains($0) || name.contains($0) }) { return .chromium }
+        if let url = bundleURL {
+            let product = url.appendingPathComponent("Contents/Resources/app/product.json")
+            if let data = try? Data(contentsOf: product),
+               let json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+               json["dataFolderName"] != nil, json["extensionsGallery"] != nil { return .vscode }
+            let frameworks = url.appendingPathComponent("Contents/Frameworks")
+            if FileManager.default.fileExists(atPath: frameworks.appendingPathComponent("Electron Framework.framework").path) { return .chromium }
+            for framework in (try? FileManager.default.contentsOfDirectory(at: frameworks, includingPropertiesForKeys: nil)) ?? [] {
+                if ["Versions/Current/Helpers/chrome_crashpad_handler", "Helpers/chrome_crashpad_handler"].contains(where: {
+                    FileManager.default.fileExists(atPath: framework.appendingPathComponent($0).path)
+                }) { return .chromium }
+            }
+        }
+        let chromium = ["com.google.chrome", "org.chromium.chromium", "com.brave.browser", "com.microsoft.edgemac",
+                        "com.vivaldi.vivaldi", "com.operasoftware.opera", "com.operasoftware.operagx",
+                        "com.operasoftware.operanext", "com.operasoftware.operadeveloper"]
+        if chromium.contains(where: { bundle == $0 || bundle.hasPrefix($0 + ".") }) { return .chromium }
         return .other
     }
 }

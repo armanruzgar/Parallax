@@ -62,6 +62,8 @@ final class AppModel {
     var backupStorage: Int64?
     private(set) var terminationRequested = false
     var notice: String?
+    var recoveryDate: Date?
+    @ObservationIgnored private var recoveryURL: URL?
     var importedFromPreviousVersion = false
 
     @ObservationIgnored private var canSave = true
@@ -93,6 +95,7 @@ final class AppModel {
     @ObservationIgnored private var reportedSyncIssues: Set<String> = []
     @ObservationIgnored private var terminationReplied = false
     @ObservationIgnored private var reloadGeneration = 0
+    @ObservationIgnored private var cleanupBlockers: [String: (Date, [String])] = [:]
     @ObservationIgnored private var savedDate: Date?
     @ObservationIgnored private var warnedCannotSave = false
     @ObservationIgnored private(set) var syncsStarted = 0
@@ -140,7 +143,10 @@ final class AppModel {
                 apps = state.apps
                 accounts = state.accounts
                 savedDate = stateModificationDate()
+                let lastGood = stateURL.deletingLastPathComponent().appendingPathComponent("state.last-good.json")
+                if (try? Data(contentsOf: lastGood)) != data { try? data.write(to: lastGood, options: .atomic) }
             } catch {
+                if (try? JSONDecoder().decode(SavedState.self, from: data)) == nil { offerRecovery() }
                 canSave = false
                 report("Parallax couldn't read its saved spaces (\(error.localizedDescription)). Nothing was changed on disk.")
             }
@@ -159,6 +165,50 @@ final class AppModel {
         if previous.libraryProblem {
             report("Parallax couldn't read the previous version's library.json, so your spaces weren't brought over. It tries again the next time it starts unless you make changes now.")
         } else { save() }
+    }
+
+    private func offerRecovery() {
+        let directory = stateURL.deletingLastPathComponent()
+        let candidates = ["state.last-good.json", "state.backup.json"].compactMap { name -> (URL, Date)? in
+            let url = directory.appendingPathComponent(name)
+            guard let data = try? Data(contentsOf: url), let state = try? JSONDecoder().decode(SavedState.self, from: data),
+                  state.version == 1, let date = (try? FileManager.default.attributesOfItem(atPath: url.path)[.modificationDate]) as? Date else { return nil }
+            return (url, date)
+        }
+        if let newest = candidates.max(by: { $0.1 < $1.1 }) { recoveryURL = newest.0; recoveryDate = newest.1 }
+    }
+
+    func dismissRecovery() { recoveryDate = nil }
+
+    func restoreState() {
+        guard let copy = recoveryURL else { return }
+        do {
+            let data = try Data(contentsOf: copy)
+            let state = try JSONDecoder().decode(SavedState.self, from: data)
+            guard state.version == 1 else { throw CocoaError(.coderReadCorrupt) }
+            let stamp = ISO8601DateFormatter().string(from: Date()).replacingOccurrences(of: ":", with: "-")
+            var damaged = stateURL.deletingLastPathComponent().appendingPathComponent("state.damaged-\(stamp).json")
+            if FileManager.default.fileExists(atPath: damaged.path) {
+                damaged = stateURL.deletingLastPathComponent().appendingPathComponent("state.damaged-\(stamp)-\(UUID().uuidString).json")
+            }
+            try FileManager.default.moveItem(at: stateURL, to: damaged)
+            do { try data.write(to: stateURL, options: .atomic) }
+            catch {
+                try? FileManager.default.moveItem(at: damaged, to: stateURL)
+                throw error
+            }
+            apps = state.apps
+            accounts = state.accounts
+            savedDate = stateModificationDate()
+            canSave = true
+            warnedCannotSave = false
+            dismissRecovery()
+            recoveryURL = nil
+            notice = nil
+            let lastGood = stateURL.deletingLastPathComponent().appendingPathComponent("state.last-good.json")
+            if (try? Data(contentsOf: lastGood)) != data { try? data.write(to: lastGood, options: .atomic) }
+            save()
+        } catch { report("Couldn't restore the saved spaces: \(error.localizedDescription)") }
     }
 
     func report(_ message: String?) {
@@ -227,51 +277,84 @@ final class AppModel {
         }
     }
 
-    /// Prunes old chat backups and stale caches of Claude spaces that aren't open, and shares their identical files.
-    @discardableResult
-    func cleanUpLeftovers() -> Task<Void, Never> {
-        refreshRunning()
-        let backups = backupsURL, now = now()
-        func userData(_ spaces: [Space]) -> [URL] {
-            spaces.map { URL(fileURLWithPath: $0.folder, isDirectory: true).appendingPathComponent("UserData", isDirectory: true) }
+    private func spacesUsingCleanupFolder(_ folder: URL) -> [Space] {
+        let path = Self.resolvedPath(folder.path)
+        return apps.filter { $0.kind == .claude }.flatMap(\.spaces).filter { space in
+            let folders = ClaudeChats.folders(for: space)
+            return [folders.sessions.deletingLastPathComponent(), folders.config].contains { Self.resolvedPath($0.path) == path }
         }
-        let spaces = apps.filter { $0.kind == .claude }.flatMap(\.spaces)
-        let all = userData(spaces), idle = userData(spaces.filter { running[$0.id] == nil })
+    }
+
+    func cleanupBlockerNames(for folder: URL) -> [String] {
+        running = running.filter { !hooks.isTerminated($0.value) }
+        for (id, instance) in hooks.discoverRunningSpaces(apps) where !hooks.isTerminated(instance) {
+            running[id] = instance
+        }
+        let spaces = spacesUsingCleanupFolder(folder)
+        if syncingClaudeChats { return ["Claude"] }
+        let active = spaces.filter { launching.contains($0.id) || running[$0.id] != nil }.map(\.name)
+        if !active.isEmpty { return active }
+        let key = Self.resolvedPath(folder.path)
+        let date = Date()
+        if let cached = cleanupBlockers[key], date.timeIntervalSince(cached.0) < 1 { return cached.1 }
+        let names = Array(Set(spaces.flatMap { claudeBlockers(writingInto: $0).map(\.name) })).sorted()
+        cleanupBlockers[key] = (date, names)
+        return names
+    }
+
+    @discardableResult
+    func cleanUpLeftovers() -> Task<Int64, Never> {
+        let backups = backupsURL, now = now()
+        let folders = apps.filter { $0.kind == .claude }.flatMap(\.spaces).map { ClaudeChats.folders(for: $0) }
+        let userData = folders.map { $0.sessions.deletingLastPathComponent() }
+        let configs = folders.map(\.config)
+        let closed: @Sendable (URL) async -> Bool = { [weak self] folder in
+            await self?.cleanupBlockerNames(for: folder).isEmpty ?? false
+        }
         return Task.detached(priority: .background) {
-            Housekeeping.pruneBackups(in: backups, now: now)
-            Housekeeping.pruneCaches(userData: idle, now: now)
-            Housekeeping.shareIdenticalFiles(userData: all, idle: idle, now: now)
+            let backupsFreed = Housekeeping.pruneBackups(in: backups, now: now)
+            let cachesFreed = await Housekeeping.pruneCaches(userData: userData, now: now, isClosed: closed)
+            let shared = await Housekeeping.shareIdenticalFiles(userData: userData, configs: configs, now: now, isClosed: closed)
+            return backupsFreed + cachesFreed + shared
         }
     }
 
     // MARK: Storage
 
-    /// Measures every space's folder plus Parallax's own chat backups.
     func measureStorage() async {
-        let spaces = apps.flatMap(\.spaces).map { ($0.id, URL(fileURLWithPath: $0.folder, isDirectory: true)) }
+        let spaces = apps.flatMap { app in
+            app.spaces.map { space in
+                let folders = ClaudeChats.folders(for: space)
+                return (space.id, folders.root, app.kind == .claude ? folders.userData : nil, app.kind == .claude ? folders.config : nil)
+            }
+        }
         let backups = backupsURL
         let (measured, backupSize) = await Task.detached(priority: .utility) {
-            (spaces.map { SpaceStorage.measure(spaceID: $0.0, folder: $0.1) }, Housekeeping.size(of: backups))
+            (spaces.map { SpaceStorage.measure(spaceID: $0.0, folder: $0.1, userData: $0.2, config: $0.3) }, Housekeeping.size(of: backups))
         }.value
-        storage = Dictionary(uniqueKeysWithValues: measured.map { ($0.id, $0) })
+        storage = Dictionary(measured.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
         backupStorage = backupSize
     }
 
-    func cleanUpNow() async {
-        await cleanUpLeftovers().value
+    @discardableResult
+    func cleanUpNow() async -> Int64 {
+        let freed = await cleanUpLeftovers().value
         await measureStorage()
+        return freed
     }
 
     func removeVMImage(_ spaceID: UUID) async {
-        refreshRunning()
         guard let space = apps.flatMap(\.spaces).first(where: { $0.id == spaceID }) else { return }
-        guard running[spaceID] == nil else {
-            report(SpaceError.running(space.name).localizedDescription)
+        let folder = ClaudeChats.folders(for: space).sessions.deletingLastPathComponent()
+        let blockers = cleanupBlockerNames(for: folder)
+        guard blockers.isEmpty else {
+            report("Quit \(blockers.joined(separator: ", ")) before removing its VM image.")
             return
         }
-        let folder = URL(fileURLWithPath: space.folder, isDirectory: true)
         do {
-            try await Task.detached { try Housekeeping.removeVMImage(folder: folder) }.value
+            try await Housekeeping.removeVMImage(userData: folder) { [weak self] folder in
+                await self?.cleanupBlockerNames(for: folder).isEmpty ?? false
+            }
         } catch {
             report("Couldn't remove \(space.name)'s VM image: \(error.localizedDescription)")
         }
@@ -293,7 +376,7 @@ final class AppModel {
             return
         }
         let id = UUID()
-        let kind = AppKind.detect(name: name, bundleID: bundleID)
+        let kind = AppKind.detect(bundleID: bundleID, bundleURL: url)
         apps.append(ManagedApp(
             id: id, name: name, path: url.path, bundleID: bundleID,
             kind: kind, dataFolder: Paths.newAppFolder(id: id), sharedCodexHistory: kind == .codex
@@ -326,6 +409,34 @@ final class AppModel {
         let id = UUID()
         var space = Space(id: id, name: name, folder: Paths.newSpaceFolder(app: apps[index], spaceID: id), email: email)
         if let codexAccount { space.environment = "CODEX_HOME=\(codexAccount.homeFolder.path)" }
+        apps[index].spaces.append(space)
+        save()
+        return space
+    }
+
+    func addExistingFolder(_ folder: URL, to appID: UUID) throws -> Space {
+        guard let index = apps.firstIndex(where: { $0.id == appID }), apps[index].kind != .other,
+              !(apps[index].kind == .codex && apps[index].sharedCodexHistory) else {
+            throw ExistingFolderError.unavailable
+        }
+        var directory: ObjCBool = false
+        guard FileManager.default.fileExists(atPath: folder.path, isDirectory: &directory), directory.boolValue else {
+            throw ExistingFolderError.missing
+        }
+        guard ["UserData", "FirefoxProfile", "CodexHome"].contains(where: {
+            var isDirectory: ObjCBool = false
+            return FileManager.default.fileExists(atPath: folder.appendingPathComponent($0).path, isDirectory: &isDirectory) && isDirectory.boolValue
+        }) else { throw ExistingFolderError.invalid }
+        let path = Self.resolvedPath(folder.path)
+        guard !apps.flatMap(\.spaces).contains(where: { space in
+            let other = Self.resolvedPath(space.folder)
+            return path == other || path.hasPrefix(other + "/") || other.hasPrefix(path + "/")
+        }) else { throw ExistingFolderError.overlap }
+        var space = Space(name: "Restored space", folder: folder.path)
+        if apps[index].kind == .claude {
+            let config = ClaudeChats.folders(for: space).config
+            if let email = ClaudeProvider.signedInEmail(configFolder: config), !email.isEmpty { space.name = email; space.email = email }
+        }
         apps[index].spaces.append(space)
         save()
         return space
@@ -383,7 +494,7 @@ final class AppModel {
         if moveDataToTrash {
             let folder = URL(fileURLWithPath: space.folder).standardizedFileURL
             let profiles = URL(fileURLWithPath: apps[appIndex].dataFolder).appendingPathComponent("Profiles").standardizedFileURL
-            guard folder.deletingLastPathComponent() == profiles, UUID(uuidString: folder.lastPathComponent) != nil else {
+            guard folder.deletingLastPathComponent().path == profiles.path, UUID(uuidString: folder.lastPathComponent) != nil else {
                 throw SpaceError.unusualFolder(space.name)
             }
             let dependents = spacesDepending(on: space)
@@ -438,6 +549,7 @@ final class AppModel {
     func launch(_ space: Space, in app: ManagedApp, continueURL: URL? = nil) async throws {
         guard !terminationRequested, launching.insert(space.id).inserted else { return }
         defer { launching.remove(space.id) }
+        cleanupBlockers.removeAll()
         refreshRunning()
         if let instance = running[space.id], !hooks.isTerminated(instance) {
             if continueURL != nil { throw LaunchError.alreadyRunning(space.name) }
@@ -946,6 +1058,18 @@ enum SpaceError: LocalizedError {
         case .running(let name): "Quit \(name) before deleting it."
         case .inUse(let name, let others):
             "\(others.joined(separator: ", ")) use files inside \(name)'s folder, so its data wasn't moved to the Trash."
+        }
+    }
+}
+
+private enum ExistingFolderError: LocalizedError {
+    case unavailable, missing, invalid, overlap
+    var errorDescription: String? {
+        switch self {
+        case .unavailable: "This app can't use a separate space folder."
+        case .missing: "This folder doesn't exist."
+        case .invalid: "This isn't a space data folder."
+        case .overlap: "This folder overlaps another space's data folder."
         }
     }
 }

@@ -35,13 +35,13 @@ A space is a separate copy of an app with its own sign-in and data. Open as many
 |---|---|
 | Claude | `--user-data-dir` and `CLAUDE_CONFIG_DIR` |
 | Codex (the ChatGPT app) | `--user-data-dir`, `CODEX_HOME` and `CODEX_ELECTRON_USER_DATA_PATH` |
-| Chrome-family browsers and Electron apps | `--user-data-dir` |
+| Chrome-family browsers and Electron apps | `--user-data-dir`. A few Electron apps choose their own folder and ignore this, so check that a new space asks you to sign in. |
 | VS Code-family editors | `--user-data-dir` and `--extensions-dir` |
 | Firefox | `-profile` and `-no-remote` |
 | Anything else | Not isolated; opens the app as usual |
 
 - A running space shows a green dot with **Show** and **Quit**. Parallax never starts the same space twice.
-- **Edit Space** adds launch arguments or environment variables (`KEY=VALUE`, or `unset KEY`). Folder settings are checked before launch.
+- **Edit Space** adds launch arguments or environment variables (`KEY=VALUE`, or `unset KEY`). A matching pair of quotes around a value is removed. Folder settings are checked before launch.
 - Codex works differently by default; see below.
 
 ### Your chats come with you
@@ -103,6 +103,8 @@ Everything lives in `~/Library/Application Support/Parallax/`:
 |---|---|
 | `state.json` | Your apps, spaces and usage accounts |
 | `state.backup.json` | A copy of `state.json` from before the last removal |
+| `state.last-good.json` | The last successfully loaded state |
+| `state.damaged-<timestamp>.json` | The damaged state kept when a saved copy is restored |
 | `Profiles/` | Each space's data folder, including its sign-in |
 | `AccountSessions/` | Private command-line logins used only to read usage |
 | `ChatBackups/` | Chat files saved before Parallax replaced, deleted or archived them, and each space's Claude settings file from before Parallax filed chats under its groups. Deleted after 14 days |
@@ -115,6 +117,8 @@ The same cleanup stores files that are identical in several spaces only once: ca
 The **Storage** page shows how much each space uses (VM image, chats, build caches, other), lets you remove a space's VM image right away, and has **Clean Up Now** to run the cleanup without waiting.
 
 ## Troubleshooting
+
+If `state.json` cannot be read, Parallax offers to restore the newest usable saved copy and keeps the damaged file.
 
 - **"This account's command-line login has ended."** The provider's login expired. Click **Sign In** on that account.
 - **"Claude is also open without a space."** Claude reopened on its own, usually after updating itself or after a restart, so it shows Claude's default account. Quit it and open your space from Parallax.

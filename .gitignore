@@ -29,5 +29,4 @@ dist/
 .codex/
 .relay/
 
-# Python bytecode from the localization checker
 __pycache__/

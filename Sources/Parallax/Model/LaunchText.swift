@@ -81,7 +81,11 @@ enum LaunchText {
             guard let equals = line.firstIndex(of: "=") else { continue }
             let key = String(line[..<equals])
             guard isValidKey(key) else { continue }
-            result.values[key] = String(line[line.index(after: equals)...])
+            var value = String(line[line.index(after: equals)...])
+            if value.count >= 2, let first = value.first, first == value.last, first == "\"" || first == "'" {
+                value.removeFirst(); value.removeLast()
+            }
+            result.values[key] = value
             result.unset.remove(key)
         }
         return result

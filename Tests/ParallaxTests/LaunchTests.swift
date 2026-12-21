@@ -29,6 +29,24 @@ final class LaunchTextTests: XCTestCase {
         XCTAssertEqual(parsed.unset, ["C"])
     }
 
+    func testQuotedEnvironmentValues() {
+        let values = LaunchText.environment("A=\"some value\"\nB='\"text\"'\nC='single'").values
+        XCTAssertEqual(values["A"], "some value")
+        XCTAssertEqual(values["B"], "\"text\"")
+        XCTAssertEqual(values["C"], "single")
+    }
+
+    func testBundleDetectionUsesContents() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let framework = root.appendingPathComponent("Contents/Frameworks/Electron Framework.framework")
+        try FileManager.default.createDirectory(at: framework, withIntermediateDirectories: true)
+        XCTAssertEqual(AppKind.detect(bundleID: "notion.id", bundleURL: root), .chromium)
+        XCTAssertEqual(AppKind.detect(bundleID: "example.operator"), .other)
+        XCTAssertEqual(AppKind.detect(bundleID: "com.google.chrome.fake"), .chromium)
+        XCTAssertEqual(AppKind.detect(bundleID: "com.google.chromefake"), .other)
+    }
+
     func testRemovingOption() {
         XCTAssertEqual(["--user-data-dir=/x", "--keep", "--user-data-dir", "/y", "z"].removingOption(["--user-data-dir"]), ["--keep", "z"])
         XCTAssertEqual(LaunchText.removingEnvironment(["CODEX_HOME"], from: "CODEX_HOME=/x\nKEEP=1\nunset CODEX_HOME"), "KEEP=1")
@@ -44,6 +62,12 @@ final class LaunchPlanTests: XCTestCase {
 
     private func space(arguments: String = "", environment: String = "", inherit: Bool = false) -> Space {
         Space(name: "Work", folder: "/data/app/Profiles/s1", arguments: arguments, environment: environment, inheritEnvironment: inherit)
+    }
+
+    func testUnsetOverridesParentEnvironment() throws {
+        let plan = try LaunchPlanner.plan(app: app(.other), space: space(environment: "unset SECRET\nunset ABSENT"), parentEnvironment: parent, home: "/tmp")
+        XCTAssertEqual(plan.environment["SECRET"], "")
+        XCTAssertNil(plan.environment["ABSENT"])
     }
 
     func testClaudeGetsUserDataAndConfigFolder() throws {
@@ -112,7 +136,7 @@ final class LaunchPlanTests: XCTestCase {
 
     func testUnsetRemovesVariable() throws {
         let plan = try LaunchPlanner.plan(app: app(.chromium), space: space(environment: "LANG=fr\nunset LANG"), parentEnvironment: parent)
-        XCTAssertNil(plan.environment["LANG"])
+        XCTAssertEqual(plan.environment["LANG"], "")
     }
 
     func testIsolationMarker() {
@@ -153,12 +177,12 @@ final class LaunchPlanTests: XCTestCase {
     }
 
     func testDetection() {
-        XCTAssertEqual(AppKind.detect(name: "ChatGPT", bundleID: "com.openai.codex"), .codex)
-        XCTAssertEqual(AppKind.detect(name: "Claude", bundleID: "com.anthropic.claudefordesktop"), .claude)
-        XCTAssertEqual(AppKind.detect(name: "Google Chrome", bundleID: "com.google.Chrome"), .chromium)
-        XCTAssertEqual(AppKind.detect(name: "Cursor", bundleID: "com.todesktop.230313mzl4w4u92"), .vscode)
-        XCTAssertEqual(AppKind.detect(name: "Firefox", bundleID: "org.mozilla.firefox"), .firefox)
-        XCTAssertEqual(AppKind.detect(name: "Arc", bundleID: "company.thebrowser.Browser"), .other)
+        XCTAssertEqual(AppKind.detect(bundleID: "com.openai.codex"), .codex)
+        XCTAssertEqual(AppKind.detect(bundleID: "com.anthropic.claudefordesktop"), .claude)
+        XCTAssertEqual(AppKind.detect(bundleID: "com.google.Chrome"), .chromium)
+        XCTAssertEqual(AppKind.detect(bundleID: "com.todesktop.230313mzl4w4u92"), .vscode)
+        XCTAssertEqual(AppKind.detect(bundleID: "org.mozilla.firefox"), .firefox)
+        XCTAssertEqual(AppKind.detect(bundleID: "company.thebrowser.Browser"), .other)
     }
 }
 

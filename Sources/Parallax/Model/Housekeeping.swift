@@ -7,17 +7,18 @@ enum Housekeeping {
 
     /// Deletes backup folders whose name stamp is older than `maxAge`. Folders without a readable stamp are kept.
     @discardableResult
-    static func pruneBackups(in backups: URL, now: Date) -> Int {
+    static func pruneBackups(in backups: URL, now: Date) -> Int64 {
         let formatter = DateFormatter()
         formatter.locale = Locale(identifier: "en_US_POSIX")
         formatter.timeZone = TimeZone(identifier: "UTC")
         formatter.dateFormat = "yyyy-MM-dd'T'HH-mm-ss'Z'"
-        var removed = 0
+        var removed: Int64 = 0
         for folder in (try? FileManager.default.contentsOfDirectory(at: backups, includingPropertiesForKeys: nil)) ?? [] {
             guard let stamp = formatter.date(from: String(folder.lastPathComponent.prefix(20))),
-                  now.timeIntervalSince(stamp) > maxAge,
-                  (try? FileManager.default.removeItem(at: folder)) != nil else { continue }
-            removed += 1
+                  now.timeIntervalSince(stamp) > maxAge else { continue }
+            let bytes = size(of: folder)
+            guard (try? FileManager.default.removeItem(at: folder)) != nil else { continue }
+            removed += bytes
         }
         return removed
     }
@@ -34,15 +35,16 @@ enum Housekeeping {
 
     /// Deletes items in each `caches` folder that weren't used within its age limit. Pass only spaces that aren't running.
     @discardableResult
-    static func pruneCaches(userData folders: [URL], now: Date) -> Int {
-        var removed = 0
-        for userData in folders {
+    static func pruneCaches(userData folders: [URL], now: Date, isClosed: @Sendable (URL) async -> Bool) async -> Int64 {
+        var removed: Int64 = 0
+        for userData in Set(folders.map { $0.resolvingSymlinksInPath().standardizedFileURL }) {
             for cache in caches {
                 let parent = userData.appendingPathComponent(cache.folder, isDirectory: true)
                 for item in (try? FileManager.default.contentsOfDirectory(at: parent, includingPropertiesForKeys: nil)) ?? [] {
-                    guard let used = lastModified(item, depth: cache.depth), now.timeIntervalSince(used) > cache.maxAge,
-                          (try? FileManager.default.removeItem(at: item)) != nil else { continue }
-                    removed += 1
+                    guard let used = lastModified(item, depth: cache.depth), now.timeIntervalSince(used) > cache.maxAge else { continue }
+                    let bytes = size(of: item)
+                    guard await isClosed(userData), (try? FileManager.default.removeItem(at: item)) != nil else { continue }
+                    removed += bytes
                 }
             }
         }
@@ -74,33 +76,37 @@ extension Housekeeping {
     /// Clones share disk blocks until one of them changes. `all` lists every space's `UserData`, `idle` those not running.
     /// Returns the bytes that no longer take their own space.
     @discardableResult
-    static func shareIdenticalFiles(userData all: [URL], idle: [URL], now: Date) -> Int64 {
-        struct Candidate { var url: URL; var writable: Bool; var modified: Date }
-        let idle = Set(idle.map { $0.standardizedFileURL.path })
+    static func shareIdenticalFiles(userData: [URL], configs: [URL], now: Date,
+                                    isClosed: @Sendable (URL) async -> Bool) async -> Int64 {
+        struct Candidate { var url: URL; var owner: URL; var modified: Date }
         let keys: [URLResourceKey] = [.isRegularFileKey, .fileSizeKey, .contentModificationDateKey]
+        var roots: [URL: URL] = [:]
+        for folder in Set(userData.map({ $0.resolvingSymlinksInPath().standardizedFileURL })) {
+            for child in ["claude-code-sessions", "claude-code", "claude-code-vm"] {
+                roots[folder.appendingPathComponent(child).standardizedFileURL] = folder
+            }
+        }
+        for folder in Set(configs.map({ $0.resolvingSymlinksInPath().standardizedFileURL })) {
+            roots[folder.appendingPathComponent("projects").standardizedFileURL] = folder
+        }
         var bySize: [Int: [Candidate]] = [:]
-        for userData in Set(all.map(\.standardizedFileURL)) {
-            for folder in sharedContent {
-                let root = userData.appendingPathComponent(folder, isDirectory: true)
-                guard let files = FileManager.default.enumerator(at: root, includingPropertiesForKeys: keys) else { continue }
-                for case let file as URL in files {
-                    guard let values = try? file.resourceValues(forKeys: Set(keys)), values.isRegularFile == true,
-                          let size = values.fileSize, size >= sharedMinimumSize, let modified = values.contentModificationDate,
-                          !file.lastPathComponent.hasSuffix(".tmp") else { continue }
-                    bySize[size, default: []].append(Candidate(url: file, writable: idle.contains(userData.path), modified: modified))
-                }
+        for (root, owner) in roots {
+            for file in files(in: root, keys: keys) {
+                guard let values = try? file.resourceValues(forKeys: Set(keys)), values.isRegularFile == true,
+                      let size = values.fileSize, size >= sharedMinimumSize, let modified = values.contentModificationDate,
+                      !file.lastPathComponent.hasSuffix(".tmp") else { continue }
+                bySize[size, default: []].append(Candidate(url: file, owner: owner, modified: modified))
             }
         }
         var freed: Int64 = 0
-        for (size, group) in bySize where group.count > 1 && group.contains(where: \.writable) {
-            // Files that can't be replaced come first, so the others become clones of them.
+        for (size, group) in bySize where group.count > 1 {
             var kept: [(url: URL, block: off_t?)] = []
-            for file in group.sorted(by: { ($0.writable ? 1 : 0, $0.url.path) < ($1.writable ? 1 : 0, $1.url.path) }) {
+            for file in group.sorted(by: { $0.url.path < $1.url.path }) {
                 let block = firstBlock(file.url)
                 if let block, kept.contains(where: { $0.block == block }) { continue }
-                guard file.writable, now.timeIntervalSince(file.modified) > sharedSettleTime,
+                guard now.timeIntervalSince(file.modified) > sharedSettleTime,
                       let original = kept.first(where: { FileManager.default.contentsEqual(atPath: $0.url.path, andPath: file.url.path) }),
-                      replace(file.url, withCloneOf: original.url) else {
+                      await isClosed(file.owner), replace(file.url, withCloneOf: original.url) else {
                     kept.append((file.url, block))
                     continue
                 }
@@ -108,6 +114,11 @@ extension Housekeeping {
             }
         }
         return freed
+    }
+
+    private static func files(in root: URL, keys: [URLResourceKey]) -> [URL] {
+        guard let enumerator = FileManager.default.enumerator(at: root, includingPropertiesForKeys: keys) else { return [] }
+        return enumerator.allObjects.compactMap { $0 as? URL }
     }
 
     /// Where the file's first byte sits on the disk. Two files with the same answer share their blocks.
@@ -152,12 +163,20 @@ struct SpaceStorage: Identifiable, Equatable, Sendable {
     var other: Int64 { max(0, total - vmImage - chats - buildCaches) }
 
     /// Sizes count each file in full, so chats that are APFS clones of another space's copy may use less.
-    static func measure(spaceID: UUID, folder: URL) -> SpaceStorage {
-        let userData = folder.appendingPathComponent("UserData", isDirectory: true)
-        func size(_ path: String) -> Int64 { Housekeeping.size(of: userData.appendingPathComponent(path)) }
+    static func measure(spaceID: UUID, folder: URL, userData: URL? = nil, config: URL? = nil) -> SpaceStorage {
+        let userData = userData ?? folder.appendingPathComponent("UserData", isDirectory: true)
+        let config = config ?? userData.appendingPathComponent("ClaudeConfig", isDirectory: true)
+        let paths = [folder, userData, config].map { $0.resolvingSymlinksInPath().standardizedFileURL }
+            .sorted { $0.path.count < $1.path.count }
+        var roots: [URL] = []
+        for path in paths where !roots.contains(where: { path.path == $0.path || path.path.hasPrefix($0.path + "/") }) {
+            roots.append(path)
+        }
         return SpaceStorage(
-            id: spaceID, total: Housekeeping.size(of: folder), vmImage: size("vm_bundles"),
-            chats: size("ClaudeConfig/projects") + size("claude-code-sessions"), buildCaches: size("simulator-builds")
+            id: spaceID, total: roots.reduce(0) { $0 + Housekeeping.size(of: $1) },
+            vmImage: Housekeeping.size(of: userData.appendingPathComponent("vm_bundles")),
+            chats: Housekeeping.size(of: config.appendingPathComponent("projects")) + Housekeeping.size(of: userData.appendingPathComponent("claude-code-sessions")),
+            buildCaches: Housekeeping.size(of: userData.appendingPathComponent("simulator-builds"))
         )
     }
 }
@@ -179,9 +198,11 @@ extension Housekeeping {
     }
 
     /// Deletes a space's Claude VM image. Claude downloads it again when the space next needs it.
-    static func removeVMImage(folder: URL) throws {
-        let bundles = folder.appendingPathComponent("UserData/vm_bundles", isDirectory: true)
+    static func removeVMImage(userData: URL, isClosed: @Sendable (URL) async -> Bool) async throws {
+        let folder = userData.resolvingSymlinksInPath().standardizedFileURL
+        let bundles = folder.appendingPathComponent("vm_bundles", isDirectory: true)
         for item in (try? FileManager.default.contentsOfDirectory(at: bundles, includingPropertiesForKeys: nil)) ?? [] {
+            guard await isClosed(folder) else { return }
             try FileManager.default.removeItem(at: item)
         }
     }

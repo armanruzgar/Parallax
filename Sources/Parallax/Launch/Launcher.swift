@@ -94,7 +94,7 @@ enum Launcher {
             for running in runningInstances(of: app) {
                 guard let arguments = ProcessArguments.arguments(of: running.processIdentifier) else { continue }
                 let folders = folderArguments(arguments, kind: app.kind).map(normalized)
-                if let match = markers.first(where: { folders.contains($0.1) }) { found[match.0] = running }
+                for match in markers where folders.contains(match.1) { found[match.0] = running }
             }
         }
         return found

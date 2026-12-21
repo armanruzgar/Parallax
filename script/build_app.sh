@@ -41,7 +41,23 @@ if [[ "${1:-}" == "--install" ]]; then
     echo "Quit Parallax first, then run this again." >&2
     exit 1
   fi
-  rm -rf "/Applications/$APP_NAME.app"
-  mv "$APP" "/Applications/$APP_NAME.app"
+  destination="/Applications/$APP_NAME.app"
+  incoming="$(mktemp -d "/Applications/.$APP_NAME.new.XXXXXX")"
+  previous="$(mktemp -d "/Applications/.$APP_NAME.old.XXXXXX")"
+  rmdir "$incoming" "$previous"
+  if ! cp -R "$APP" "$incoming"; then
+    rm -rf "$incoming"
+    exit 1
+  fi
+  if [[ -e "$destination" ]] && ! mv "$destination" "$previous"; then
+    rm -rf "$incoming"
+    exit 1
+  fi
+  if ! mv "$incoming" "$destination"; then
+    if [[ -e "$previous" ]]; then mv "$previous" "$destination"; fi
+    rm -rf "$incoming"
+    exit 1
+  fi
+  rm -rf "$previous"
   echo "Installed /Applications/$APP_NAME.app"
 fi
