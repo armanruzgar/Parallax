@@ -84,7 +84,8 @@ final class ProviderRegressionTests: XCTestCase {
         try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: script.path)
         let session = try CodexSession(codexHome: root, executable: script)
         session.close()
-        try await Task.sleep(for: .seconds(2))
+        let deadline = Date().addingTimeInterval(10)
+        while !FileManager.default.fileExists(atPath: marker.path), Date() < deadline { try await Task.sleep(for: .milliseconds(100)) }
         XCTAssertTrue(FileManager.default.fileExists(atPath: marker.path))
     }
 }

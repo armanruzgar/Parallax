@@ -146,7 +146,9 @@ final class AppModel {
                 let lastGood = stateURL.deletingLastPathComponent().appendingPathComponent("state.last-good.json")
                 if (try? Data(contentsOf: lastGood)) != data { try? data.write(to: lastGood, options: .atomic) }
             } catch {
-                if (try? JSONDecoder().decode(SavedState.self, from: data)) == nil { offerRecovery() }
+                // Another version's file isn't damaged, so don't offer to replace it.
+                let version = ((try? JSONSerialization.jsonObject(with: data)) as? [String: Any])?["version"] as? Int
+                if (version ?? 1) == 1 { offerRecovery() }
                 canSave = false
                 report("Parallax couldn't read its saved spaces (\(error.localizedDescription)). Nothing was changed on disk.")
             }
@@ -208,6 +210,7 @@ final class AppModel {
             let lastGood = stateURL.deletingLastPathComponent().appendingPathComponent("state.last-good.json")
             if (try? Data(contentsOf: lastGood)) != data { try? data.write(to: lastGood, options: .atomic) }
             save()
+            refreshRunning()
         } catch { report("Couldn't restore the saved spaces: \(error.localizedDescription)") }
     }
 
@@ -286,10 +289,10 @@ final class AppModel {
     }
 
     func cleanupBlockerNames(for folder: URL) -> [String] {
-        running = running.filter { !hooks.isTerminated($0.value) }
-        for (id, instance) in hooks.discoverRunningSpaces(apps) where !hooks.isTerminated(instance) {
-            running[id] = instance
-        }
+        var current = running.filter { !hooks.isTerminated($0.value) }
+        for (id, instance) in hooks.discoverRunningSpaces(apps) where !hooks.isTerminated(instance) { current[id] = instance }
+        // Asked for every file the cleanup looks at, and each assignment updates the window.
+        if current != running { running = current }
         let spaces = spacesUsingCleanupFolder(folder)
         if syncingClaudeChats { return ["Claude"] }
         let active = spaces.filter { launching.contains($0.id) || running[$0.id] != nil }.map(\.name)
@@ -325,7 +328,7 @@ final class AppModel {
         let spaces = apps.flatMap { app in
             app.spaces.map { space in
                 let folders = ClaudeChats.folders(for: space)
-                return (space.id, folders.root, app.kind == .claude ? folders.userData : nil, app.kind == .claude ? folders.config : nil)
+                return (space.id, folders.root, folders.userData, app.kind == .claude ? folders.config : nil)
             }
         }
         let backups = backupsURL

@@ -33,7 +33,8 @@ enum Housekeeping {
         ("simulator-builds", 3, maxAge), ("vm_bundles", 1, vmImageMaxAge),
     ]
 
-    /// Deletes items in each `caches` folder that weren't used within its age limit. Pass only spaces that aren't running.
+    /// Deletes items in each `caches` folder that weren't used within its age limit.
+    /// `isClosed` is asked right before each deletion, because a space can open while this runs.
     @discardableResult
     static func pruneCaches(userData folders: [URL], now: Date, isClosed: @Sendable (URL) async -> Bool) async -> Int64 {
         var removed: Int64 = 0
@@ -63,23 +64,22 @@ enum Housekeeping {
 }
 
 extension Housekeeping {
-    /// Folders in a space's `UserData` where every space ends up with the same files:
-    /// carried chats, their staged copies, and the Claude Code builds each space downloads for itself.
-    static let sharedContent = ["ClaudeConfig/projects", "claude-code-sessions", "claude-code", "claude-code-vm"]
     static let sharedMinimumSize = 256 * 1024
     /// A file changed this recently may still be being written.
     static let sharedSettleTime: TimeInterval = 3600
     /// Held while a chat file is replaced, by this pass and by a chat carry-over, so neither undoes the other.
     static let rewriteLock = NSLock()
 
-    /// Replaces files in `idle` spaces that are byte-for-byte equal to a file in another space with an APFS clone of it.
-    /// Clones share disk blocks until one of them changes. `all` lists every space's `UserData`, `idle` those not running.
+    /// Replaces files that are byte-for-byte equal to a file in another space with an APFS clone of it.
+    /// Clones share disk blocks until one of them changes. Files in a folder that `isClosed` denies are never replaced.
     /// Returns the bytes that no longer take their own space.
     @discardableResult
     static func shareIdenticalFiles(userData: [URL], configs: [URL], now: Date,
                                     isClosed: @Sendable (URL) async -> Bool) async -> Int64 {
         struct Candidate { var url: URL; var owner: URL; var modified: Date }
         let keys: [URLResourceKey] = [.isRegularFileKey, .fileSizeKey, .contentModificationDateKey]
+        // Where every space ends up with the same files: carried chats, their staged copies,
+        // and the Claude Code builds each space downloads for itself.
         var roots: [URL: URL] = [:]
         for folder in Set(userData.map({ $0.resolvingSymlinksInPath().standardizedFileURL })) {
             for child in ["claude-code-sessions", "claude-code", "claude-code-vm"] {
@@ -99,9 +99,15 @@ extension Housekeeping {
             }
         }
         var freed: Int64 = 0
+        // Files that can't be replaced come first, so that the closed spaces' copies become clones of them.
+        var open: Set<URL> = []
+        for owner in Set(roots.values) {
+            if await !isClosed(owner) { open.insert(owner) }
+        }
+        func order(_ file: Candidate) -> (Int, String) { (open.contains(file.owner) ? 0 : 1, file.url.path) }
         for (size, group) in bySize where group.count > 1 {
             var kept: [(url: URL, block: off_t?)] = []
-            for file in group.sorted(by: { $0.url.path < $1.url.path }) {
+            for file in group.sorted(by: { order($0) < order($1) }) {
                 let block = firstBlock(file.url)
                 if let block, kept.contains(where: { $0.block == block }) { continue }
                 guard now.timeIntervalSince(file.modified) > sharedSettleTime,

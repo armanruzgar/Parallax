@@ -105,7 +105,9 @@ struct ContentView: View {
             Button("Restore") { model.restoreState() }
             Button("Not Now", role: .cancel) { model.dismissRecovery() }
         } message: {
-            if let date = model.recoveryDate { Text("A saved copy is from \(date.formatted(date: .abbreviated, time: .shortened)).") }
+            if let date = model.recoveryDate {
+                Text("Parallax couldn't read its saved spaces. A copy from \(date.formatted(date: .abbreviated, time: .shortened)) can be restored. The damaged file is kept.")
+            }
         }
         .alert("Parallax", isPresented: Binding(get: { model.notice != nil && model.recoveryDate == nil }, set: { if !$0 { model.notice = nil } })) {
             Button("OK") { model.notice = nil; recoveredNotice = nil }

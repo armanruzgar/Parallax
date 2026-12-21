@@ -32,6 +32,9 @@ struct ChatCopy: Codable, Hashable, Sendable {
         title == other.title && titleSource == other.titleSource && titleSetAtMs == other.titleSetAtMs
     }
 
+    /// The same record on disk, even when one of the two values was changed since it was read.
+    func isSameCopy(as other: ChatCopy?) -> Bool { spaceID == other?.spaceID && namespace == other?.namespace && sessionID == other?.sessionID }
+
     /// Claude's Code sidebar sorts by this time.
     var sidebarOrderAt: Double { lastTurnEdgeAt ?? lastActivityAt }
     var transcriptCwds: Set<String> { Set([cwd, originCwd, worktreePath].compactMap { $0 }) }
@@ -155,7 +158,7 @@ struct Chat: Identifiable, Hashable, Sendable {
         let latest = chosen.map { $0.titleSetAtMs ?? 0 }.max()
         guard let latest else { return nil }
         let tied = chosen.filter { ($0.titleSetAtMs ?? 0) == latest }
-        return tied.first { $0 == source } ?? tied.first { $0 == destination }
+        return tied.first { $0.isSameCopy(as: source) } ?? tied.first { $0.isSameCopy(as: destination) }
             ?? tied.sorted { $0.namespace.path < $1.namespace.path }.first
     }
     var title: String { (chosenTitle(source: newest) ?? newest).title ?? "Untitled conversation" }
@@ -1075,7 +1078,6 @@ enum ClaudeChats {
                 if let object, isArchived(object) { throw ChatError.removedInTarget }
                 throw ChatError.unreadableTarget
             }
-
             return transfer
         }
         transfer.targetRecord = namespace.appendingPathComponent(existing.sessionID + ".json")
@@ -1095,13 +1097,11 @@ enum ClaudeChats {
         }
         if existing == source {
             transfer.kind = currentKind()
-
             return transfer
         }
         guard let targetTranscript = try? existingTranscript?.data.get()
         else {
             transfer.kind = .update
-
             return transfer
         }
         if hasPrefix(targetTranscript, sourceTranscript) {
@@ -1114,7 +1114,6 @@ enum ClaudeChats {
             transfer.targetHasOwnMessages = existing.cliSessionID == source.cliSessionID
                 && holdsOwnMessages(targetTranscript, beyond: sourceTranscript)
         }
-
         return transfer
     }
 

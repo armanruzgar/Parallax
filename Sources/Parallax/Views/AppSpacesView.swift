@@ -226,7 +226,7 @@ struct AppSpacesView: View {
             model.report("\(existing.name) is already in Parallax.")
             return
         }
-        if identifier != app.bundleID {
+        if let saved = app.bundleID, identifier != saved {
             let name = (bundle?.object(forInfoDictionaryKey: "CFBundleDisplayName") as? String)
                 ?? (bundle?.object(forInfoDictionaryKey: "CFBundleName") as? String) ?? url.deletingPathExtension().lastPathComponent
             let alert = NSAlert()

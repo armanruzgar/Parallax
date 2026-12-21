@@ -18,7 +18,7 @@ One Mac, several Claude and Codex accounts. Parallax shows how much of each acco
 
 - Session and weekly limits for every Claude and Codex account, side by side.
 - Shows when a Claude or Codex account has a limit reset available.
-- Each account has its own private command-line login, separate from your app spaces.
+- Each account has its own private command-line login, separate from your app spaces. Removing an account signs it out on this Mac and moves its login folder to the Trash, unless a space uses that folder.
 - Refreshes every 15 minutes, and every 5 minutes while the Usage page is open. Signed-out accounts are re-checked hourly, and an account is only marked signed out after the answer is confirmed.
 - Uses the highest version of `claude` and `codex` it can find, and shows which one.
 
@@ -42,6 +42,7 @@ A space is a separate copy of an app with its own sign-in and data. Open as many
 
 - A running space shows a green dot with **Show** and **Quit**. Parallax never starts the same space twice.
 - **Edit Space** adds launch arguments or environment variables (`KEY=VALUE`, or `unset KEY`). A matching pair of quotes around a value is removed. Folder settings are checked before launch.
+- When you delete a space you can keep its data folder. **Add Existing Folder…** in App Settings adds it back as a space.
 - Codex works differently by default; see below.
 
 ### Your chats come with you
@@ -118,8 +119,7 @@ The **Storage** page shows how much each space uses (VM image, chats, build cach
 
 ## Troubleshooting
 
-If `state.json` cannot be read, Parallax offers to restore the newest usable saved copy and keeps the damaged file.
-
+- **"Restore saved spaces?"** `state.json` is damaged. **Restore** brings back the newest usable copy of it and keeps the damaged file next to it.
 - **"This account's command-line login has ended."** The provider's login expired. Click **Sign In** on that account.
 - **"Claude is also open without a space."** Claude reopened on its own, usually after updating itself or after a restart, so it shows Claude's default account. Quit it and open your space from Parallax.
 - **Nothing happens after Google sign-in in a Claude space.** The sign-in link went to another Claude window. Open the space from Parallax and choose **Quit Other Claude Windows and Open**, sign in, then open your other spaces again.

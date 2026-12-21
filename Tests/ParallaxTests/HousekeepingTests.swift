@@ -153,4 +153,19 @@ final class HousekeepingTests: XCTestCase {
         XCTAssertEqual(freed, 0)
         XCTAssertNotEqual(Housekeeping.firstBlock(a), Housekeeping.firstBlock(b))
     }
+
+    func testClosedSpacesShareTheOpenSpacesFileWhateverTheOrder() async throws {
+        let files = try ["A", "B", "Z"].map { space in
+            let url = root.appendingPathComponent("\(space)/UserData/claude-code/1.0/claude")
+            try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try Data(repeating: 9, count: 300_000).write(to: url)
+            try FileManager.default.setAttributes([.modificationDate: now - 10 * day], ofItemAtPath: url.path)
+            return url
+        }
+        let spaces = ["A", "B", "Z"].map { root.appendingPathComponent("\($0)/UserData") }
+        let freed = await Housekeeping.shareIdenticalFiles(userData: spaces, configs: [], now: now, isClosed: { !$0.path.hasSuffix("/Z/UserData") })
+        XCTAssertEqual(freed, 600_000)
+        let open = try XCTUnwrap(Housekeeping.firstBlock(files[2]))
+        XCTAssertEqual(files.map(Housekeeping.firstBlock), [open, open, open])
+    }
 }

@@ -69,6 +69,7 @@ final class ArchiveTests: ChatFixture {
         XCTAssertEqual(ClaudeChats.syncAll(to: b, spaces: [a, b], backups: backups).archived, 0)
         XCTAssertEqual(ClaudeChats.scan([a]).count, 0)
     }
+
     func testTerminalArchiveCarriesItsTime() throws {
         let a = space("A"), b = space("B")
         for space in [a, b] { try writeNativeChat(in: space, lines: [line("user", "one")], lastActivity: 100) }
@@ -100,5 +101,4 @@ final class ArchiveTests: ChatFixture {
             XCTAssertEqual(ClaudeChats.syncAll(to: b, spaces: [a, b], backups: backups).archived, 0, key)
         }
     }
-
 }

@@ -90,8 +90,56 @@ final class StorageRecoveryTests: ChatFixture {
         try Data("bad".utf8).write(to: state)
         try Data("bad".utf8).write(to: support.appendingPathComponent("state.backup.json"))
         XCTAssertNil(model(support).recoveryDate)
-        try Data("{\"version\":2,\"apps\":[],\"accounts\":[]}".utf8).write(to: state)
-        XCTAssertNil(model(support).recoveryDate)
+        try JSONEncoder().encode(SavedState()).write(to: support.appendingPathComponent("state.backup.json"))
+        for other in ["{\"version\":2,\"apps\":[],\"accounts\":[]}", "{\"version\":2,\"spaces\":{}}"] {
+            try Data(other.utf8).write(to: state)
+            XCTAssertNil(model(support).recoveryDate, "Another version's file isn't damaged")
+        }
+        for damaged in ["{\"version\":1,\"spaces\":{}}", "{\"apps\":[]}", "{"] {
+            try Data(damaged.utf8).write(to: state)
+            XCTAssertNotNil(model(support).recoveryDate, damaged)
+        }
+    }
+
+    func testRestoredSpacesThatAreOpenShowAsRunning() throws {
+        let support = root.appendingPathComponent("support")
+        let space = Space(name: "Open", folder: root.appendingPathComponent("open").path)
+        let original = model(support)
+        original.apps = [ManagedApp(name: "Saved", path: "/tmp/app", kind: .claude, dataFolder: root.path, spaces: [space])]
+        original.save()
+        _ = model(support)
+        try Data("{broken".utf8).write(to: support.appendingPathComponent("state.json"))
+        let restored = model(support)
+        let instance = NSRunningApplication.current
+        restored.hooks.isTerminated = { _ in false }
+        restored.hooks.discoverRunningSpaces = { apps in Dictionary(uniqueKeysWithValues: apps.flatMap(\.spaces).map { ($0.id, instance) }) }
+        restored.restoreState()
+        XCTAssertEqual(Array(restored.running.keys), [space.id])
+    }
+
+    func testAskingWhetherAFolderIsClosedDoesNotUpdateTheWindow() {
+        let m = model(root.appendingPathComponent("support"))
+        let open = UUID(), instance = NSRunningApplication.current
+        m.hooks.isTerminated = { _ in false }
+        m.hooks.discoverRunningSpaces = { _ in [open: instance] }
+        _ = m.cleanupBlockerNames(for: root)
+        XCTAssertEqual(Array(m.running.keys), [open])
+        let assigned = expectation(description: "running was assigned")
+        assigned.isInverted = true
+        withObservationTracking { _ = m.running } onChange: { assigned.fulfill() }
+        XCTAssertEqual(m.cleanupBlockerNames(for: root), [])
+        wait(for: [assigned], timeout: 0.1)
+    }
+
+    func testStorageCountsACustomFolderOfAnyApp() async throws {
+        let m = model(root.appendingPathComponent("support"))
+        let custom = root.appendingPathComponent("custom")
+        try FileManager.default.createDirectory(at: custom, withIntermediateDirectories: true)
+        try Data(repeating: 1, count: 100_000).write(to: custom.appendingPathComponent("History"))
+        let space = Space(name: "Browser", folder: root.appendingPathComponent("space").path, arguments: "--user-data-dir=\(custom.path)")
+        m.apps = [ManagedApp(name: "Browser", path: "/tmp/app", kind: .chromium, dataFolder: root.path, spaces: [space])]
+        await m.measureStorage()
+        XCTAssertGreaterThanOrEqual(m.storage[space.id]?.total ?? 0, 100_000)
     }
 
     func testAddingExistingFolderAndRejectingOverlaps() throws {

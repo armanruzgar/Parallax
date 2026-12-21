@@ -21,6 +21,7 @@ struct StorageView: View {
                     Button {
                         Task {
                             cleaning = true
+                            freed = nil
                             defer { cleaning = false }
                             freed = await model.cleanUpNow()
                         }

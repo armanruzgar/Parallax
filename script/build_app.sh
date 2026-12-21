@@ -58,6 +58,6 @@ if [[ "${1:-}" == "--install" ]]; then
     rm -rf "$incoming"
     exit 1
   fi
-  rm -rf "$previous"
+  rm -rf "$previous" "$APP"
   echo "Installed /Applications/$APP_NAME.app"
 fi

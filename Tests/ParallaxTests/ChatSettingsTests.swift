@@ -51,6 +51,18 @@ final class ChatSettingsTests: ChatFixture {
         XCTAssertEqual(try record(b)["titleSetAtMs"] as? Double, 20)
         XCTAssertEqual(try record(b)["memoryOff"] as? Bool, true)
     }
+
+    func testUntimedTitleOfTheSourceWinsAfterItsApprovalsChanged() throws {
+        let a = space("A"), b = space("B")
+        for (space, title) in [(a, "A name"), (b, "B name")] {
+            try writeNativeChat(in: space, lines: [line("user", "hi")], lastActivity: 100, title: title, extra: ["titleSource": "user"])
+        }
+        let chat = try XCTUnwrap(ClaudeChats.scan([a, b]).first)
+        var source = try XCTUnwrap(chat.copies.first { $0.spaceID == b.spaceID })
+        source.approvals.trusted.toggle()
+        XCTAssertEqual(chat.chosenTitle(source: source)?.title, "B name")
+    }
+
     func testNewerDestinationTitleConvergesAfterMessages() throws {
         let a = space("A"), b = space("B"), spaces = [a, b]
         try writeNativeChat(in: a, lines: [line("user", "hi"), line("user", "more")], lastActivity: 200,
@@ -134,5 +146,4 @@ final class ChatSettingsTests: ChatFixture {
         try ClaudeChats.apply(transfer(to: b, spaces: [a, b]), backups: backups)
         XCTAssertEqual(try record(b)["createdAt"] as? Double, 0)
     }
-
 }
