@@ -155,6 +155,8 @@ struct UsageAccount: Codable, Identifiable, Hashable, Sendable {
             .appendingPathComponent(id.uuidString.lowercased(), isDirectory: true)
             .appendingPathComponent(provider == .claude ? "ClaudeConfig" : "CodexHome", isDirectory: true)
     }
+
+    var sessionFolder: URL { homeFolder.deletingLastPathComponent() }
 }
 
 // New stored properties must be Optional (or decoded with decodeIfPresent): an undecodable state.json hides every space.

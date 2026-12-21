@@ -76,6 +76,18 @@ final class AppModel {
     @ObservationIgnored var hooks: AppHooks
     @ObservationIgnored var usagePageVisible = false
     @ObservationIgnored private var signOutStrikes: Set<UUID> = []
+    @ObservationIgnored var readDetectedEmail: @Sendable (URL) -> String? = { ClaudeProvider.signedInEmail(configFolder: $0) }
+    @ObservationIgnored private var emailTask: Task<Void, Never>?
+    @ObservationIgnored private var emailGeneration = 0
+    @ObservationIgnored private var removingAccounts: Set<UUID> = []
+    @ObservationIgnored var logout: @MainActor (UsageAccount) async throws -> Void = { account in
+        let result: CLIResult
+        switch account.provider {
+        case .claude: result = try await ProviderCLI.run("claude", ["auth", "logout"], environment: ClaudeProvider.environment(account.homeFolder), timeout: 30)
+        case .codex: result = try await ProviderCLI.run("codex", ["logout"], environment: ["CODEX_HOME": account.homeFolder.path], timeout: 30)
+        }
+        if result.status != 0 { throw ProviderError.failed("The sign-out command failed.") }
+    }
     @ObservationIgnored private var signInTasks: [UUID: Task<ProviderStatus, Error>] = [:]
     @ObservationIgnored private var syncTask: Task<(ClaudeChats.SyncResult, ChatSyncCache), Never>?
     @ObservationIgnored private var reportedSyncIssues: Set<String> = []
@@ -345,9 +357,12 @@ final class AppModel {
 
     /// Include ancestors too: moving a nested space can remove data another space uses.
     func spacesDepending(on space: Space) -> [Space] {
-        let folder = Self.resolvedPath(space.folder)
+        spacesDepending(onFolder: space.folder).filter { $0.id != space.id }
+    }
+
+    func spacesDepending(onFolder path: String) -> [Space] {
+        let folder = Self.resolvedPath(path)
         return apps.flatMap(\.spaces).filter { other in
-            guard other.id != space.id else { return false }
             let words = ((try? LaunchText.words(other.arguments)) ?? []).map { word in
                 if word.hasPrefix("-"), let equals = word.firstIndex(of: "=") { return String(word[word.index(after: equals)...]) }
                 return word
@@ -384,7 +399,7 @@ final class AppModel {
     // MARK: Running instances
 
     func refreshRunning() {
-        refreshDetectedEmails()
+        Task { await refreshDetectedEmails() }
         running = running.filter { !hooks.isTerminated($0.value) }
         for (spaceID, instance) in hooks.discoverRunningSpaces(apps) where running[spaceID] == nil && !hooks.isTerminated(instance) {
             running[spaceID] = instance
@@ -672,12 +687,30 @@ final class AppModel {
     // MARK: Usage accounts
 
     /// Reads which account each Claude space is signed in to, so its usage shows without typing the email.
-    func refreshDetectedEmails() {
-        var detected: [UUID: String] = [:]
-        for (_, space) in claudeSpaces {
-            if let email = ClaudeProvider.signedInEmail(configFolder: ClaudeChats.folders(for: space).config) { detected[space.id] = email }
+    func refreshDetectedEmails() async {
+        emailGeneration += 1
+        if let emailTask { await emailTask.value; return }
+        let task = Task { @MainActor in
+            while true {
+                let generation = emailGeneration
+                let folders = claudeSpaces.map { ($0.space.id, ClaudeChats.folders(for: $0.space).config) }
+                let readEmail = readDetectedEmail
+                let detected = await Task.detached {
+                    var result: [UUID: String] = [:]
+                    for (id, folder) in folders {
+                        if let email = readEmail(folder) { result[id] = email }
+                    }
+                    return result
+                }.value
+                if generation == emailGeneration {
+                    if detected != detectedEmails { detectedEmails = detected }
+                    emailTask = nil
+                    break
+                }
+            }
         }
-        if detected != detectedEmails { detectedEmails = detected }
+        emailTask = task
+        await task.value
     }
 
     /// The account a space is signed in to, falling back to the email saved on the space.
@@ -697,17 +730,39 @@ final class AppModel {
 
     /// `email` is the account expected to sign in; sign-in replaces it with the one that actually did.
     func addAccount(provider: Provider, label: String, email: String = "") async {
+        if let existing = account(forEmail: email, provider: provider) {
+            if existing.signedIn { notice = "This account is already on the Usage page." }
+            else { await signIn(existing.id) }
+            return
+        }
         let account = UsageAccount(provider: provider, label: label.isEmpty ? "\(provider.label) account" : label, email: email)
         accounts.append(account)
         save()
-        await signIn(account.id)
+        await signIn(account.id, isNew: true)
     }
 
-    func removeAccount(_ id: UUID) {
+    func removeAccount(_ id: UUID, backup: Bool = true) async {
+        guard let account = accounts.first(where: { $0.id == id }), removingAccounts.insert(id).inserted else { return }
+        defer { removingAccounts.remove(id) }
         cancelSignIn(id)
+        while busyAccounts.contains(id) { await Task { try? await Task.sleep(for: .milliseconds(50)) }.value }
+        busyAccounts.insert(id)
+        defer { busyAccounts.remove(id) }
+        let spaces = spacesDepending(onFolder: account.sessionFolder.path)
+        if spaces.isEmpty {
+            let folder = account.sessionFolder
+            if FileManager.default.fileExists(atPath: folder.path) {
+                do { try await logout(account) }
+                catch {
+                    notice = "Parallax couldn't sign out of \(account.label): \(error.localizedDescription)" + (account.provider == .claude ? " Its login may still be saved in the Keychain." : "")
+                }
+                do { try hooks.trash(folder) }
+                catch { notice = [notice, "Parallax couldn't move the login folder to the Trash: \(error.localizedDescription)"].compactMap { $0 }.joined(separator: " ") }
+            }
+        }
         accounts.removeAll { $0.id == id }
         signOutStrikes.remove(id)
-        save(backup: true)
+        save(backup: backup)
     }
 
     func renameAccount(_ id: UUID, to label: String) {
@@ -716,7 +771,7 @@ final class AppModel {
         save()
     }
 
-    func signIn(_ id: UUID) async {
+    func signIn(_ id: UUID, isNew: Bool = false) async {
         guard let account = accounts.first(where: { $0.id == id }), !busyAccounts.contains(id) else { return }
         busyAccounts.insert(id)
         signingIn.insert(id)
@@ -730,10 +785,27 @@ final class AppModel {
         signInTasks[id] = task
         do {
             let status = try await task.value
-            guard !task.isCancelled else { return }
+            if task.isCancelled { throw CancellationError() }
+            if isNew, let email = status.email, !email.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+               accounts.contains(where: { $0.id != id && $0.provider == account.provider && $0.email.trimmingCharacters(in: .whitespacesAndNewlines).caseInsensitiveCompare(email.trimmingCharacters(in: .whitespacesAndNewlines)) == .orderedSame }) {
+                busyAccounts.remove(id)
+                await Task { await removeAccount(id, backup: false) }.value
+                notice = "This account is already on the Usage page."
+                return
+            }
             apply(status, to: id)
+            let expected = account.email.trimmingCharacters(in: .whitespacesAndNewlines)
+            let actual = status.email?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            if !expected.isEmpty && !actual.isEmpty && expected.caseInsensitiveCompare(actual) != .orderedSame {
+                notice = "You signed in as \(actual), not \(expected). This card now shows \(actual)'s usage. " + (isNew ? "To track \(expected), choose Track Usage again and sign in as that account." : "Sign in again as \(expected) to switch back.")
+            }
         } catch {
-            record(error, for: id)
+            if isNew && !removingAccounts.contains(id) {
+                busyAccounts.remove(id)
+                let previousNotice = notice
+                await Task { await removeAccount(id, backup: false) }.value
+                notice = error is CancellationError ? previousNotice : error.localizedDescription
+            } else { record(error, for: id) }
         }
     }
 
@@ -759,7 +831,7 @@ final class AppModel {
         for id in accounts.map(\.id) {
             guard let account = accounts.first(where: { $0.id == id }), !busyAccounts.contains(id) else { continue }
             if onlyIfStale {
-                let last = account.signedIn ? account.lastRefreshed : lastAttempt[id]
+                let last = account.signedIn ? [account.lastRefreshed, lastAttempt[id]].compactMap { $0 }.max() : lastAttempt[id]
                 let interval: TimeInterval = account.signedIn ? (usagePageVisible ? 270 : 870) : 3600
                 if let last, now().timeIntervalSince(last) < interval { continue }
             }

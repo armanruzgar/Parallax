@@ -15,7 +15,7 @@ struct ProviderStatus: Sendable, Equatable {
 enum ClaudeProvider {
     typealias Runner = @Sendable (String, [String], [String: String], TimeInterval) async throws -> CLIResult
 
-    private static func environment(_ configFolder: URL) -> [String: String] {
+    static func environment(_ configFolder: URL) -> [String: String] {
         // Must not change: the CLI hashes this exact string into its Keychain item name.
         ["CLAUDE_CONFIG_DIR": configFolder.path, "LANG": "en_US.UTF-8", "LC_ALL": "en_US.UTF-8", "TZ": "UTC"]
     }
@@ -26,7 +26,9 @@ enum ClaudeProvider {
             "claude", ["auth", "login", "--claudeai"], environment: environment(configFolder), timeout: 300
         )
         guard result.status == 0 else { throw ProviderError.failed("Claude sign-in didn't finish.") }
-        return try await status(configFolder: configFolder)
+        do { return try await status(configFolder: configFolder) }
+        catch is CancellationError { throw CancellationError() }
+        catch { return ProviderStatus(email: signedInEmail(configFolder: configFolder), plan: nil, windows: [], usageError: error.localizedDescription) }
     }
 
     static func status(
@@ -163,7 +165,7 @@ enum ClaudeProvider {
             if reset.hasSuffix("(UTC)") { reset = String(reset.dropLast(5)).trimmingCharacters(in: .whitespaces) }
             resetsAt = parseReset(reset, now: now)
         }
-        var percent = Int(min(value, 100).rounded())
+        var percent = usagePercent(value)
         if let resetsAt, resetsAt <= now { percent = 0 }
         return (order, UsageWindow(title: name, percent: percent, resetsAt: resetsAt))
     }

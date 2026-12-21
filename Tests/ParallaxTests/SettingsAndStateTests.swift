@@ -181,7 +181,7 @@ final class SettingsAndStateTests: ChatFixture {
     }
 
     @MainActor
-    func testBackupRotatesOnlyBeforeRemovalsAndNeverAutoRestores() throws {
+    func testBackupRotatesOnlyBeforeRemovalsAndNeverAutoRestores() async throws {
         let model = model()
         var app = app()
         let target = Space(name: "Target", folder: Paths.newSpaceFolder(app: app, spaceID: UUID()))
@@ -197,7 +197,9 @@ final class SettingsAndStateTests: ChatFixture {
         model.renameAccount(model.accounts[0].id, to: "Renamed")
         XCTAssertEqual(try Data(contentsOf: backup), before)
         let beforeAccount = try Data(contentsOf: state)
-        model.removeAccount(model.accounts[0].id)
+        setenv("PARALLAX_SUPPORT_DIR", root.path, 1)
+        defer { unsetenv("PARALLAX_SUPPORT_DIR") }
+        await model.removeAccount(model.accounts[0].id)
         XCTAssertEqual(try Data(contentsOf: backup), beforeAccount)
         let beforeApp = try Data(contentsOf: state)
         model.removeApp(app.id)

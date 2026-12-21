@@ -11,23 +11,42 @@ struct AppIcon: View {
     }
 }
 
+@MainActor
+private let relativeFormatter: RelativeDateTimeFormatter = {
+    let formatter = RelativeDateTimeFormatter()
+    formatter.dateTimeStyle = .named
+    return formatter
+}()
+
+@MainActor
+func relativeTime(_ date: Date, now: Date) -> String {
+    relativeFormatter.localizedString(for: date, relativeTo: now)
+}
+
+@MainActor
+func resetText(_ date: Date, now: Date) -> String {
+    "\(date <= now ? "Reset" : "Resets") \(relativeTime(date, now: now))"
+}
+
 struct UsageBar: View {
     var window: UsageWindow
 
     var body: some View {
-        let percent = window.percent(at: Date())
-        VStack(alignment: .leading, spacing: 3) {
-            HStack {
-                Text(window.title).font(.callout)
-                Spacer()
-                Text("\(percent)%").font(.callout.monospacedDigit().weight(.semibold))
-            }
-            ProgressView(value: Double(percent), total: 100)
-                .tint(percent >= 100 ? .red : percent >= 85 ? .orange : .accentColor)
-            if let resetsAt = window.resetsAt {
-                Text("Resets \(resetsAt, format: .relative(presentation: .named))")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
+        TimelineView(.everyMinute) { context in
+            let percent = window.percent(at: context.date)
+            VStack(alignment: .leading, spacing: 3) {
+                HStack {
+                    Text(window.title).font(.callout)
+                    Spacer()
+                    Text("\(percent)%").font(.callout.monospacedDigit().weight(.semibold))
+                }
+                ProgressView(value: Double(percent), total: 100)
+                    .tint(percent >= 100 ? .red : percent >= 85 ? .orange : .accentColor)
+                if let resetsAt = window.resetsAt {
+                    Text(resetText(resetsAt, now: context.date))
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
             }
         }
     }
@@ -37,15 +56,19 @@ struct UsageBadge: View {
     var account: UsageAccount
 
     var body: some View {
-        let now = Date()
-        if account.badgeState(at: now) != .hidden, let headline = account.headline(at: now) {
-            Text("\(headline.percent)%")
-                .font(.caption.monospacedDigit().weight(.semibold))
-                .padding(.horizontal, 6)
-                .padding(.vertical, 2)
-                .background((account.badgeState(at: now) == .stale ? Color.secondary : color(headline.percent)).opacity(0.18), in: Capsule())
-                .foregroundStyle((account.badgeState(at: now) == .stale ? Color.secondary : color(headline.percent)))
-                .help("\(account.label): \(headline.title) \(headline.percent)% used")
+        if account.signedIn && !account.windows.isEmpty {
+            TimelineView(.everyMinute) { context in
+                let now = context.date
+                if let headline = account.headline(at: now) {
+                    Text("\(headline.percent)%")
+                        .font(.caption.monospacedDigit().weight(.semibold))
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background((account.badgeState(at: now) == .stale ? Color.secondary : color(headline.percent)).opacity(0.18), in: Capsule())
+                        .foregroundStyle((account.badgeState(at: now) == .stale ? Color.secondary : color(headline.percent)))
+                        .help("\(account.label): \(headline.title) \(headline.percent)% used")
+                }
+            }
         }
     }
 

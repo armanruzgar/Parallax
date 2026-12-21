@@ -22,6 +22,8 @@ final class DetectedEmailTests: ChatFixture {
 
     @MainActor
     func testSpaceUsageFollowsTheSignedInAccountAndTrackingAddsIt() async throws {
+        setenv("PARALLAX_SUPPORT_DIR", root.path, 1)
+        defer { unsetenv("PARALLAX_SUPPORT_DIR") }
         let model = AppModel(support: root.appendingPathComponent("support"), defaults: MemoryDefaults(), startServices: false, hooks: testHooks())
         var app = ManagedApp(name: "Claude", path: "/Applications/Claude.app", bundleID: "com.anthropic.claudefordesktop", kind: .claude, dataFolder: root.path)
         let signedIn = Space(name: "Signed in", folder: root.appendingPathComponent("one").path, email: "typed@example.com")
@@ -31,7 +33,7 @@ final class DetectedEmailTests: ChatFixture {
         model.apps = [app]
         try writeConfig(ClaudeChats.folders(for: signedIn), account: ["emailAddress": "Real@Example.com"])
 
-        model.refreshDetectedEmails()
+        await model.refreshDetectedEmails()
         XCTAssertEqual(model.email(for: signedIn), "Real@Example.com", "What the space is signed in to wins over the typed email")
         XCTAssertEqual(model.email(for: typedOnly), "typed@example.com")
         XCTAssertEqual(model.email(for: fresh), "")
@@ -48,15 +50,50 @@ final class DetectedEmailTests: ChatFixture {
 
         // Signing in to another account inside the space moves its usage to that account.
         try writeConfig(ClaudeChats.folders(for: signedIn), account: ["emailAddress": "other@example.com"])
-        model.refreshDetectedEmails()
+        await model.refreshDetectedEmails()
         XCTAssertNil(model.account(for: signedIn, in: app))
         XCTAssertEqual(model.email(for: signedIn), "other@example.com")
 
-        // A failed sign-in keeps the expected email so the row still points at the account.
         model.signInStatus = { _ in throw ProviderError.failed("Claude sign-in didn't finish.") }
         await model.addAccount(provider: .claude, label: fresh.name, email: "fresh@example.com")
-        let pending = try XCTUnwrap(model.account(forEmail: "fresh@example.com", provider: .claude))
-        XCTAssertFalse(pending.signedIn)
-        XCTAssertEqual(pending.lastError, "Claude sign-in didn't finish.")
+        XCTAssertNil(model.account(forEmail: "fresh@example.com", provider: .claude))
+        XCTAssertEqual(model.notice, "Claude sign-in didn't finish.")
+    }
+}
+
+private final class EmailReadGate: @unchecked Sendable {
+    let started = DispatchSemaphore(value: 0)
+    let proceed = DispatchSemaphore(value: 0)
+    private let lock = NSLock()
+    private var first = true
+    func waitStarted() { started.wait() }
+    func read(_ folder: URL) -> String? {
+        let value = ClaudeProvider.signedInEmail(configFolder: folder)
+        let wait = lock.withLock { let result = first; first = false; return result }
+        if wait { started.signal(); proceed.wait() }
+        return value
+    }
+}
+
+extension DetectedEmailTests {
+    @MainActor
+    func testOverlappingEmailReadsKeepNewestContents() async throws {
+        let model = AppModel(support: root.appendingPathComponent("support"), defaults: MemoryDefaults(), startServices: false, hooks: testHooks())
+        let space = Space(name: "Work", folder: root.appendingPathComponent("work").path)
+        model.apps = [ManagedApp(name: "Claude", path: root.path, kind: .claude, dataFolder: root.path, spaces: [space])]
+        let folder = ClaudeChats.folders(for: space).config
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        let config = folder.appendingPathComponent(".claude.json")
+        try Data(#"{"oauthAccount":{"emailAddress":"old@example.com"}}"#.utf8).write(to: config)
+        let gate = EmailReadGate()
+        model.readDetectedEmail = { gate.read($0) }
+        let first = Task { await model.refreshDetectedEmails() }
+        await Task.detached { gate.waitStarted() }.value
+        try Data(#"{"oauthAccount":{"emailAddress":"new@example.com"}}"#.utf8).write(to: config)
+        let second = Task { await model.refreshDetectedEmails() }
+        await Task.yield()
+        gate.proceed.signal()
+        await first.value; await second.value
+        XCTAssertEqual(model.detectedEmails[space.id], "new@example.com")
     }
 }

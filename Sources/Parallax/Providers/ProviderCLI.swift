@@ -17,6 +17,10 @@ enum ProviderError: LocalizedError, Equatable {
     }
 }
 
+func usagePercent(_ value: Double) -> Int {
+    value >= 100 ? 100 : min(99, Int(value.rounded()))
+}
+
 struct CLIResult: Sendable {
     var status: Int32
     var stdout: Data
@@ -29,14 +33,23 @@ enum ProviderCLI {
         var folders = directories ?? [
             "\(home)/.local/bin", "/opt/homebrew/bin", "/usr/local/bin", "/usr/bin",
             "\(home)/.npm-global/bin", "\(home)/.bun/bin", "\(home)/.claude/local",
+            "\(home)/.volta/bin", "\(home)/Library/pnpm", "\(home)/Library/pnpm/bin",
+            "\(home)/.yarn/bin", "\(home)/.local/share/mise/shims", "\(home)/.asdf/shims",
         ]
         if directories == nil {
-            let node = URL(fileURLWithPath: home).appendingPathComponent(".nvm/versions/node")
-            let versions = (try? FileManager.default.contentsOfDirectory(atPath: node.path)) ?? []
-            folders += versions.sorted().map { node.appendingPathComponent($0).appendingPathComponent("bin").path }
+            for (base, suffix) in [
+                (".nvm/versions/node", "bin"), (".asdf/installs/nodejs", "bin"),
+                (".local/share/mise/installs/node", "bin"), (".local/share/fnm/node-versions", "installation/bin"),
+                ("Library/Application Support/fnm/node-versions", "installation/bin")
+            ] {
+                let node = URL(fileURLWithPath: home).appendingPathComponent(base)
+                let versions = (try? FileManager.default.contentsOfDirectory(atPath: node.path)) ?? []
+                folders += versions.sorted().map { node.appendingPathComponent($0).appendingPathComponent(suffix).path }
+            }
         }
         var newest: URL?
         var newestDate = Date.distantPast
+        var newestVersion: [Int]?
         for folder in folders {
             let candidate = URL(fileURLWithPath: folder).appendingPathComponent(name)
             guard FileManager.default.isExecutableFile(atPath: candidate.path) else { continue }
@@ -48,12 +61,50 @@ enum ProviderCLI {
                 guard (try? handle.read(upToCount: 2)) == Data("#!".utf8) else { continue }
             }
             let date = attributes[.modificationDate] as? Date ?? .distantPast
-            if newest == nil || date > newestDate {
+            let version = version(of: resolved)
+            let order: ComparisonResult = {
+                guard let version else { return newestVersion == nil ? .orderedSame : .orderedAscending }
+                guard let newestVersion else { return .orderedDescending }
+                for index in 0..<max(version.count, newestVersion.count) {
+                    let a = index < version.count ? version[index] : 0
+                    let b = index < newestVersion.count ? newestVersion[index] : 0
+                    if a != b { return a > b ? .orderedDescending : .orderedAscending }
+                }
+                return .orderedSame
+            }()
+            if newest == nil || order == .orderedDescending || (order == .orderedSame && date > newestDate) {
                 newest = candidate
                 newestDate = date
+                newestVersion = version
             }
         }
         return newest
+    }
+
+    private static func version(of url: URL) -> [Int]? {
+        func parse(_ text: String) -> [Int]? {
+            let base = text.prefix { $0 != "-" && $0 != "+" }
+            let parts = base.split(separator: ".", omittingEmptySubsequences: false)
+            guard parts.count >= 2, parts.allSatisfy({ !$0.isEmpty && $0.allSatisfy(\.isNumber) }),
+                  parts.allSatisfy({ Int($0) != nil }) else { return nil }
+            return parts.compactMap { Int($0) }
+        }
+        var folder = url.deletingLastPathComponent()
+        for _ in 0..<6 {
+            let package = folder.appendingPathComponent("package.json")
+            if let data = try? Data(contentsOf: package),
+               let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+               let name = object["name"] as? String,
+               ["@anthropic-ai/claude-code", "@openai/codex"].contains(name),
+               let text = object["version"] as? String, let result = parse(text) { return result }
+            folder.deleteLastPathComponent()
+        }
+        let parts = url.pathComponents
+        for index in parts.indices where index > 0 {
+            if (["versions", "claude-code", "codex", "claude"].contains(parts[index - 1]) || parts.prefix(index).contains("Caskroom")),
+               let result = parse(parts[index]) { return result }
+        }
+        return nil
     }
 
     static func environment(adding extra: [String: String], executable: URL? = nil) -> [String: String] {

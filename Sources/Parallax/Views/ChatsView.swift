@@ -55,9 +55,11 @@ struct ChatsView: View {
         List(filtered, selection: $selectedChatID) { chat in
             VStack(alignment: .leading, spacing: 3) {
                 Text(chat.title).lineLimit(2)
-                Text("\(chat.project) · \(chat.sidebarOrder, format: .relative(presentation: .named))")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
+                TimelineView(.everyMinute) { context in
+                    Text("\(chat.project) · \(relativeTime(chat.sidebarOrder, now: context.date))")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
             }
             .padding(.vertical, 2)
             .tag(chat.id)

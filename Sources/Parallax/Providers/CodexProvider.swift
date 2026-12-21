@@ -23,7 +23,9 @@ enum CodexProvider {
             throw error
         }
         guard (completed["success"] as? Bool) == true else { throw ProviderError.failed("Codex sign-in didn't finish.") }
-        return try await readStatus(session, codexHome: codexHome)
+        do { return try await readStatus(session, codexHome: codexHome) }
+        catch is CancellationError { throw CancellationError() }
+        catch { return ProviderStatus(email: nil, plan: nil, windows: [], usageError: error.localizedDescription) }
     }
 
     static func status(codexHome: URL) async throws -> ProviderStatus {
@@ -35,10 +37,10 @@ enum CodexProvider {
     private static func readStatus(_ session: CodexSession, codexHome: URL) async throws -> ProviderStatus {
         session.send(["method": "account/read", "id": 1, "params": ["refreshToken": false]])
         session.send(["method": "account/rateLimits/read", "id": 2])
-        let accountReply = try await session.response(id: 1, timeout: 15)
+        let accountReply = try await session.response(id: 1, timeout: 120)
         _ = try status(accountReply: accountReply, limitsReply: [:])
         var limitsReply: [String: Any]
-        do { limitsReply = try await session.response(id: 2, timeout: 10) }
+        do { limitsReply = try await session.response(id: 2, timeout: 120) }
         catch is CancellationError { throw CancellationError() }
         catch { limitsReply = ["error": ["message": error.localizedDescription]] }
         var status = try status(accountReply: accountReply, limitsReply: limitsReply)
@@ -123,7 +125,7 @@ enum CodexProvider {
             let minutes = (window["windowDurationMins"] as? NSNumber)?.intValue
             let reset = (window["resetsAt"] as? NSNumber)?.doubleValue
             let resetsAt = reset.flatMap { $0 > 0 && $0 < 32_503_680_000 ? Date(timeIntervalSince1970: $0) : nil }
-            entries.append((minutes, Int(min(used, 100).rounded()), resetsAt))
+            entries.append((minutes, usagePercent(used), resetsAt))
         }
         if entries.count == 2, let first = entries[0].minutes, let second = entries[1].minutes, first > second {
             entries.swapAt(0, 1)
@@ -158,8 +160,8 @@ final class CodexSession: @unchecked Sendable {
     private var responses: [Int: [String: Any]] = [:]
     private var logins: [String: [String: Any]] = [:]
 
-    init(codexHome: URL) throws {
-        guard let executable = ProviderCLI.locate("codex") else { throw ProviderError.toolMissing("codex") }
+    init(codexHome: URL, executable: URL? = nil) throws {
+        guard let executable = executable ?? ProviderCLI.locate("codex") else { throw ProviderError.toolMissing("codex") }
         let process = box.process
         process.executableURL = executable
         process.arguments = ["app-server"]
@@ -193,9 +195,16 @@ final class CodexSession: @unchecked Sendable {
     }
 
     func close() {
-        output.fileHandleForReading.readabilityHandler = nil
+        let output = output
+        output.fileHandleForReading.readabilityHandler = { handle in
+            if handle.availableData.isEmpty { handle.readabilityHandler = nil }
+        }
         try? input.fileHandleForWriting.close()
-        box.stop()
+        let box = box
+        DispatchQueue.global().asyncAfter(deadline: .now() + 10) {
+            box.stop()
+            output.fileHandleForReading.readabilityHandler = nil
+        }
     }
 
     private func poll(timeout: TimeInterval, interval: TimeInterval, _ read: @escaping () -> [String: Any]?) async throws -> [String: Any] {

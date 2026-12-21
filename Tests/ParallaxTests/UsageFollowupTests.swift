@@ -56,6 +56,8 @@ final class UsageFollowupTests: ChatFixture {
 
     @MainActor
     func testCancelledSignInLeavesAccountUnchangedAndRemovalCancels() async {
+        setenv("PARALLAX_SUPPORT_DIR", root.path, 1)
+        defer { unsetenv("PARALLAX_SUPPORT_DIR") }
         for remove in [false, true] {
             let model = model()
             let account = UsageAccount(provider: .codex, label: "Test", email: "old@example.com", signedIn: true)
@@ -74,7 +76,7 @@ final class UsageFollowupTests: ChatFixture {
                 work = Task { await model.signIn(account.id) }
             }
             XCTAssertTrue(model.signingIn.contains(account.id))
-            if remove { model.removeAccount(account.id) } else { model.cancelSignIn(account.id) }
+            if remove { await model.removeAccount(account.id) } else { model.cancelSignIn(account.id) }
             await work?.value
             XCTAssertTrue(model.signingIn.isEmpty)
             XCTAssertTrue(model.busyAccounts.isEmpty)

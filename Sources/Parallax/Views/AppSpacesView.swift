@@ -33,9 +33,11 @@ struct AppSpacesView: View {
                     .padding(16)
                     .background(.background.secondary, in: RoundedRectangle(cornerRadius: 12))
                     if let last = model.lastSync {
-                        DisclosureGroup("Last carry-over \(last.date.formatted(.relative(presentation: .named))): \(last.result.transferred) chats carried, \(last.result.issues.count) issues") {
-                            ForEach(Array((last.result.notes + last.result.issues).enumerated()), id: \.offset) { _, text in
-                                Text(text).textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading)
+                        TimelineView(.everyMinute) { context in
+                            DisclosureGroup("Last carry-over \(relativeTime(last.date, now: context.date)): \(last.result.transferred) chats carried, \(last.result.issues.count) issues") {
+                                ForEach(Array((last.result.notes + last.result.issues).enumerated()), id: \.offset) { _, text in
+                                    Text(text).textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading)
+                                }
                             }
                         }
                     }
@@ -66,7 +68,7 @@ struct AppSpacesView: View {
             .padding(28)
         }
         .navigationTitle(app.name)
-        .onAppear { model.refreshDetectedEmails() }
+        .onAppear { Task { await model.refreshDetectedEmails() } }
         .sheet(isPresented: $addingSpace) {
             NewSpaceSheet(model: model, app: app)
         }
