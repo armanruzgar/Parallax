@@ -56,8 +56,7 @@ final class PendingTests: ChatFixture {
         let freed = await Housekeeping.shareIdenticalFiles(userData: spaces.map { $0.sessions.deletingLastPathComponent() },
                                                            configs: spaces.map(\.config), now: Date(), isClosed: { _ in true })
         XCTAssertGreaterThan(freed, 0)
-        XCTAssertGreaterThan(try pending(a, spaces, &cache, confirming: false).chats + pending(b, spaces, &cache, confirming: false).chats, 0)
-        for target in spaces { XCTAssertEqual(try pending(target, spaces, &cache), .init()) }
+        for target in spaces { XCTAssertEqual(try pending(target, spaces, &cache, confirming: false), .init()) }
     }
 
     func testOnlyAnswersAboutUnchangedFilesAreRemembered() throws {

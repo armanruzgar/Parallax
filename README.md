@@ -82,7 +82,7 @@ A space is a separate copy of an app with its own sign-in and data. Open as many
 - Anything that would be replaced or deleted is backed up first. Parallax only deletes or archives a chat you deleted or archived in another space.
 - A chat that can't be carried over raises an alert once, also after a restart. It stays listed under **Last carry-over** on the Claude page until it's solved.
 - A chat continued separately in two accounts is reported and left alone. **Continue Here** then lists each version, with when it was last used and how many messages only it has, and goes on with the one you choose. A version that gets replaced stays under **Backups** for 14 days.
-- After you install a new version of Parallax, the first open of each Claude space checks every chat once. That can take a minute with a very large history; after that, opens take about a second.
+- The first open of each Claude space checks every chat once, which can take a few minutes with a very large history. After that, Parallax only reads chats that changed, so opens take about a second. The full check comes back once after an update that changes how Parallax compares chats.
 
 ## Install
 

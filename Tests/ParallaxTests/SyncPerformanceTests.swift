@@ -149,7 +149,8 @@ final class SyncPerformanceTests: ChatFixture {
         let changes: [() throws -> Void] = [
             { try self.editRecord(b) { $0["lastFocusedAt"] = 300 } },
             { let url = try self.recordURL(b); try Data(contentsOf: url).write(to: url, options: .atomic) },
-            { try FileManager.default.setAttributes([.modificationDate: Date(timeIntervalSince1970: 42)], ofItemAtPath: self.native(a).path) },
+            // Going on in a terminal doesn't change the record.
+            { try self.append("more", to: self.native(a)) },
             {
                 let url = a.config.appendingPathComponent("projects/duplicate/" + self.cli + ".jsonl")
                 try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
@@ -157,6 +158,8 @@ final class SyncPerformanceTests: ChatFixture {
             },
         ]
         for change in changes { try change(); XCTAssertEqual(looksAt(), 1); try settle() }
+        try FileManager.default.setAttributes([.modificationDate: Date(timeIntervalSince1970: 42)], ofItemAtPath: native(a).path)
+        XCTAssertEqual(looksAt(), 0, "Claude moves the dates of older chats")
         let tombstone = try namespace(b).appendingPathComponent("deleted_" + chatID.dropFirst(6))
         try Data().write(to: tombstone)
         try settle()
@@ -225,8 +228,7 @@ final class SyncPerformanceTests: ChatFixture {
         XCTAssertGreaterThan(reads, 0)
         XCTAssertFalse(stale.stamps.isEmpty)
         stale.save(to: url)
-        // Without a version there's no telling which build checked the chats.
-        XCTAssertEqual(ChatSyncCache.load(from: url).stamps, ChatSyncCache.currentVersion == nil ? [:] : stale.stamps)
+        XCTAssertEqual(ChatSyncCache.load(from: url).stamps, stale.stamps)
     }
 
     func testAnotherVersionChecksChatsAgainButRemembersWhatTheUserWasTold() throws {

@@ -285,11 +285,10 @@ enum ChatError: LocalizedError {
 
 /// What earlier carry-overs found. Deleting it only causes a full re-check and repeats alerts about old problems.
 struct ChatSyncCache: Codable, Equatable, Sendable {
-    /// Bump when prepare, apply, or normalization decisions change.
+    /// Bump when prepare, apply, or normalization decisions change. Otherwise chats that were already checked keep their old result.
     static let logicVersion = 9
-    static let currentVersion: String? = (Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String)
-        .map { "\(logicVersion)-\($0)" }
-    var version = ChatSyncCache.currentVersion ?? ""
+    static let currentVersion = "\(logicVersion)"
+    var version = ChatSyncCache.currentVersion
     var stamps: [String: String] = [:]
     var failed: [String: String] = [:]
     /// The problems each space's last carry-over found, so each raises an alert only once.
@@ -301,15 +300,13 @@ struct ChatSyncCache: Codable, Equatable, Sendable {
 
     static func load(from url: URL) -> ChatSyncCache {
         guard let data = try? Data(contentsOf: url), var cache = try? JSONDecoder().decode(Self.self, from: data) else { return Self() }
-        // Without a version there's no telling which build checked these chats.
-        if currentVersion == nil { cache.version = "unknown" }
         cache.dropOldChecks()
         return cache
     }
 
-    /// Another version of Parallax may decide differently, so it checks every chat again.
+    /// A Parallax that decides differently checks every chat again.
     mutating func dropOldChecks() {
-        guard version != Self.currentVersion ?? "" else { return }
+        guard version != Self.currentVersion else { return }
         self = Self(reported: reported, groups: groups)
     }
 
@@ -725,13 +722,20 @@ enum ClaudeChats {
             var parts = [String(decoding: encoded, as: UTF8.self), space.config.path,
                          fileStamp(copy.namespace.appendingPathComponent(copy.sessionID + ".json").path)]
             let urls = nativeTranscripts(cliSessionID: copy.cliSessionID, in: folders) + [stagedTranscript(for: copy)].compactMap { $0 }
-            parts += urls.map(\.path).sorted().map { $0 + "=" + fileStamp($0) }
+            parts += urls.map(\.path).sorted().map { $0 + "=" + sizeStamp($0) }
             if copy.spaceID == target.spaceID { own += parts } else { others += parts }
         }
         func digest(_ parts: [String]) -> String {
             SHA256.hash(data: Data(parts.joined(separator: "\n").utf8)).map { String(format: "%02x", $0) }.joined()
         }
         return digest(others) + ":" + digest(own)
+    }
+
+    /// New messages make a chat's file bigger, and removed ones make it smaller. Its dates say nothing:
+    /// Claude moves them, so that its own cleanup keeps older chats.
+    private static func sizeStamp(_ path: String) -> String {
+        var info = stat()
+        return stat(path, &info) == 0 ? "\(info.st_size)" : "missing"
     }
 
     private static func fileStamp(_ path: String) -> String {
