@@ -76,6 +76,46 @@ final class ChatTests: ChatFixture {
         XCTAssertEqual(try transfer(to: c, spaces: [a, b, c]).kind, .upToDate)
     }
 
+    func testAChatThatGoesOnIsExtendedInsteadOfWrittenAgain() throws {
+        let a = space("A"), b = space("B"), spaces = [a, b]
+        let lines = (0..<900).map { line("user", "\($0) " + String(repeating: "x", count: 400)) }
+        try writeNativeChat(in: a, lines: lines, lastActivity: 100)
+        _ = try namespace(b)
+        try ClaudeChats.apply(transfer(to: b, spaces: spaces), backups: backups)
+        let block = try XCTUnwrap(Housekeeping.firstBlock(native(b)))
+        try append("more", to: native(a))
+        let prepared = try transfer(to: b, spaces: spaces)
+        // Claude goes on writing, so A's file is no longer the one that was read.
+        try append("later", to: native(a))
+        try ClaudeChats.apply(prepared, backups: backups)
+        XCTAssertTrue(try String(contentsOf: native(b), encoding: .utf8).contains("uuid-more"))
+        XCTAssertFalse(try String(contentsOf: native(b), encoding: .utf8).contains("uuid-later"))
+        XCTAssertEqual(Housekeeping.firstBlock(native(b)), block)
+
+        try ClaudeChats.apply(transfer(to: b, spaces: spaces), backups: backups)
+        XCTAssertEqual(try Data(contentsOf: native(b)), try Data(contentsOf: native(a)))
+        XCTAssertEqual(try XCTUnwrap(Housekeeping.firstBlock(native(a))), Housekeeping.firstBlock(native(b)))
+        XCTAssertEqual(try transfer(to: b, spaces: spaces).kind, .upToDate)
+    }
+
+    func testWritingReusesWhatIsAlreadyOnDisk() throws {
+        let data = Data((0..<900).map { "\($0) " + String(repeating: "x", count: 400) + "\n" }.joined().utf8)
+        let other = root.appendingPathComponent("other"), source = root.appendingPathComponent("source"), target = root.appendingPathComponent("target")
+        try Data("something else".utf8).write(to: other)
+        for (name, contents) in [("the same", data), ("goes on", data + Data("more\n".utf8)), ("ends earlier", data.prefix(200_000))] {
+            try contents.write(to: source)
+            try ClaudeChats.writeAtomically(data, to: target, cloning: [root.appendingPathComponent("missing"), other, source])
+            XCTAssertEqual(try Data(contentsOf: target), data, name)
+            XCTAssertEqual(try Data(contentsOf: source), contents, name)
+            XCTAssertEqual(try XCTUnwrap(Housekeeping.firstBlock(source)), Housekeeping.firstBlock(target), name)
+            XCTAssertEqual(try FileManager.default.attributesOfItem(atPath: target.path)[.posixPermissions] as? Int, 0o600, name)
+        }
+        try ClaudeChats.writeAtomically(data, to: target, cloning: [other])
+        XCTAssertEqual(try Data(contentsOf: target), data)
+        XCTAssertNotEqual(Housekeeping.firstBlock(source), Housekeeping.firstBlock(target))
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: root.path).filter { $0.hasSuffix(".tmp") }, [])
+    }
+
     func testCopyCarriedByAnEarlierVersionBecomesACloneWhenTheChatGrows() throws {
         let a = space("A"), b = space("B")
         try writeNativeChat(in: a, lines: [line("user", "hi"), line("assistant", "hello")], lastActivity: 200)

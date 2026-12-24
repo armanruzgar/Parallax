@@ -68,7 +68,7 @@ struct ContentView: View {
                         Button("Stop Waiting") { model.stopWaitingForQuit() }
                     } else if let progress = model.syncProgress {
                         ProgressView(value: Double(progress.done), total: Double(max(1, progress.total))).frame(width: 100)
-                        Text("Carrying over chats… \(progress.done) of \(progress.total)")
+                        Text("Checking chats… \(progress.done) of \(progress.total)")
                         Button("Stop") { model.stopSync() }
                             .help("Stop after the current chat and open the space")
                     } else {

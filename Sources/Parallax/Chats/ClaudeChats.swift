@@ -709,13 +709,16 @@ enum ClaudeChats {
 
     // MARK: Continuing a chat in another space
 
-    static func syncStamp(_ chat: Chat, target: SpaceFolders, targetNamespace: URL, spaces: [SpaceFolders],
-                          projectFolders: [UUID: [URL]]) -> String? {
+    /// What tells whether one copy of a chat changed.
+    private struct CopyStamp {
+        var copy: ChatCopy
+        var parts: [String]
+    }
+
+    private static func copyStamps(_ chat: Chat, spaces: [SpaceFolders], projectFolders: [UUID: [URL]]) -> [CopyStamp]? {
         let encoder = JSONEncoder()
         encoder.outputFormatting = .sortedKeys
-        var others = [target.spaceID.uuidString, target.config.path, targetNamespace.path]
-        var own = [fileStamp(targetNamespace.appendingPathComponent("deleted_" + chat.id.dropFirst("local_".count)).path),
-                   fileStamp(targetNamespace.appendingPathComponent(chat.id + ".json").path)]
+        var result: [CopyStamp] = []
         for copy in chat.copies.sorted(by: { ($0.spaceID.uuidString, $0.namespace.path) < ($1.spaceID.uuidString, $1.namespace.path) }) {
             guard let space = spaces.first(where: { $0.spaceID == copy.spaceID }), let encoded = try? encoder.encode(copy) else { return nil }
             let folders = projectFolders[copy.spaceID] ?? Self.projectFolders(config: space.config)
@@ -723,12 +726,49 @@ enum ClaudeChats {
                          fileStamp(copy.namespace.appendingPathComponent(copy.sessionID + ".json").path)]
             let urls = nativeTranscripts(cliSessionID: copy.cliSessionID, in: folders) + [stagedTranscript(for: copy)].compactMap { $0 }
             parts += urls.map(\.path).sorted().map { $0 + "=" + sizeStamp($0) }
-            if copy.spaceID == target.spaceID { own += parts } else { others += parts }
+            result.append(CopyStamp(copy: copy, parts: parts))
         }
-        func digest(_ parts: [String]) -> String {
-            SHA256.hash(data: Data(parts.joined(separator: "\n").utf8)).map { String(format: "%02x", $0) }.joined()
+        return result
+    }
+
+    private static func digest(_ parts: [String]) -> String {
+        SHA256.hash(data: Data(parts.joined(separator: "\n").utf8)).map { String(format: "%02x", $0) }.joined()
+    }
+
+    private static func othersDigest(_ copies: [CopyStamp], target: SpaceFolders, namespace: URL) -> String {
+        digest([target.spaceID.uuidString, target.config.path, namespace.path] + copies.filter { $0.copy.spaceID != target.spaceID }.flatMap(\.parts))
+    }
+
+    static func syncStamp(_ chat: Chat, target: SpaceFolders, targetNamespace: URL, spaces: [SpaceFolders],
+                          projectFolders: [UUID: [URL]]) -> String? {
+        guard let copies = copyStamps(chat, spaces: spaces, projectFolders: projectFolders) else { return nil }
+        let own = [fileStamp(targetNamespace.appendingPathComponent("deleted_" + chat.id.dropFirst("local_".count)).path),
+                   fileStamp(targetNamespace.appendingPathComponent(chat.id + ".json").path)]
+            + copies.filter { $0.copy.spaceID == target.spaceID }.flatMap(\.parts)
+        return othersDigest(copies, target: target, namespace: targetNamespace) + ":" + digest(own)
+    }
+
+    /// What `target` just got came from the other spaces, so one that had nothing to get still has nothing to get.
+    /// Otherwise a space's own messages would look new to it as soon as they were carried somewhere.
+    private static func keepOtherStamps(_ chat: Chat, before: [CopyStamp], target: SpaceFolders, targetNamespace: URL,
+                                        others: [(space: SpaceFolders, namespace: URL)], spaces: [SpaceFolders],
+                                        projectFolders: [UUID: [URL]], cache: inout ChatSyncCache) {
+        guard let data = try? Data(contentsOf: targetNamespace.appendingPathComponent(chat.id + ".json")),
+              let copy = parseRecord(data, namespace: targetNamespace, spaceID: target.spaceID),
+              let after = copyStamps(Chat(id: chat.id, copies: chat.copies.filter { !$0.isSameCopy(as: copy) } + [copy]),
+                                     spaces: spaces, projectFolders: projectFolders) else { return }
+        for (space, namespace) in others {
+            let key = ChatSyncCache.key(space.spaceID, chat.id), old = cache.stamps[key]
+            // Chats of an account that was replaced in this space still have to come to the new one.
+            let isOnlyHere = before.allSatisfy { $0.copy.spaceID == space.spaceID && $0.copy.namespace == namespace }
+            guard isOnlyHere || old?.prefix(64) == othersDigest(before, target: space, namespace: namespace).prefix(64) else { continue }
+            // Its own copy may change meanwhile, because its Claude can be open. A change anywhere else may be news.
+            func rest(_ copies: [CopyStamp]) -> [[String]] {
+                copies.filter { ![space.spaceID, target.spaceID].contains($0.copy.spaceID) }.map(\.parts)
+            }
+            guard rest(before) == rest(after) else { continue }
+            cache.stamps[key] = othersDigest(after, target: space, namespace: namespace) + (old?.dropFirst(64) ?? ":applied")
         }
-        return digest(others) + ":" + digest(own)
     }
 
     /// New messages make a chat's file bigger, and removed ones make it smaller. Its dates say nothing:
@@ -869,6 +909,9 @@ enum ClaudeChats {
         let work = unsettled(chats, target: target, targetNamespace: targetNamespace, spaces: spaces,
                              folders: folders, cache: cache, ignoringFailures: false, parallelism: parallelism)
         result.total = work.count
+        let others = work.isEmpty ? [] : spaces.filter { $0.spaceID != target.spaceID }.compactMap { space in
+            (try? primaryNamespace(in: space)).map { (space: space, namespace: $0) }
+        }
         let workers = max(1, min(parallelism, work.count))
         let readLock = NSLock()
         var next = 0
@@ -962,10 +1005,15 @@ enum ClaudeChats {
                     do {
                         reuseStamp = false
                         applied = true
+                        let copies = copyStamps(chat, spaces: spaces, projectFolders: folders)
                         try apply(transfer, backups: backups)
                         result.transferred += 1
                         // Apply can create a target project folder; the source listings remain reusable.
                         folders[target.spaceID] = projectFolders(config: target.config)
+                        if let copies {
+                            keepOtherStamps(chat, before: copies, target: target, targetNamespace: targetNamespace, others: others,
+                                            spaces: spaces, projectFolders: folders, cache: &cache)
+                        }
                         if let before, let after = syncStamp(chat, target: target, targetNamespace: targetNamespace,
                                                              spaces: spaces, projectFolders: folders), after.prefix(64) == before.prefix(64) {
                             cache.stamps[key] = String(before.prefix(64)) + ":applied"
@@ -992,7 +1040,7 @@ enum ClaudeChats {
 
     /// Finds what a carry-over into `target` would do without changing any chat, so it's safe while Claude is running.
     /// File details show which chats changed in other spaces. `confirming` also reads those, because many changes need
-    /// nothing here, such as when the chat was carried from here. The answers are remembered in `cache`.
+    /// nothing here, such as when a chat was only looked at there. The answers are remembered in `cache`.
     static func pending(to target: SpaceFolders, spaces: [SpaceFolders], cache: inout ChatSyncCache, confirming: Bool,
                         read: @Sendable (URL) throws -> Data = { try Data(contentsOf: $0) }) throws -> Pending {
         cache.dropOldChecks()
@@ -1749,7 +1797,7 @@ enum ClaudeChats {
         if let transcriptURL, let transcriptBytes {
             try manager.createDirectory(at: transcriptURL.deletingLastPathComponent(), withIntermediateDirectories: true,
                                         attributes: [.posixPermissions: 0o700])
-            try writeAtomically(transcriptBytes, to: transcriptURL, cloning: transfer.cloneSources)
+            try writeAtomically(transcriptBytes, to: transcriptURL, cloning: transfer.cloneSources + [transcriptURL])
         }
         for file in transfer.files where !refused(file.target) { copy(file) }
         // Claude cleans up old message files, so what the user brings back counts as used now.
@@ -1846,24 +1894,13 @@ enum ClaudeChats {
         return project.appendingPathComponent(cliSessionID + ".jsonl")
     }
 
-    /// When one of `sources` already holds exactly `data`, the file is an APFS clone of it, sharing disk blocks until either changes.
-    /// A carried copy rarely equals the chat's original file, but it does equal the copies already carried to other spaces.
-    private static func writeAtomically(_ data: Data, to url: URL, cloning sources: [URL] = []) throws {
+    /// Claude only adds to the end of a chat's file, and may have added more since `data` was read. So the file becomes an APFS
+    /// clone of the first of `sources` that begins with `data`, or that `data` begins with. What they share takes no disk
+    /// space and isn't written again.
+    static func writeAtomically(_ data: Data, to url: URL, cloning sources: [URL] = []) throws {
         let temporary = url.deletingLastPathComponent().appendingPathComponent(".\(UUID().uuidString).tmp")
-        let destination = url.standardizedFileURL.resolvingSymlinksInPath()
-        let source = sources.first { source in
-            var info = stat()
-            return source.standardizedFileURL.resolvingSymlinksInPath() != destination
-                && stat(source.path, &info) == 0 && info.st_mode & S_IFMT == S_IFREG && Int(info.st_size) == data.count
-                && (try? Data(contentsOf: source)) == data
-        }
-        if let source, clonefile(source.path, temporary.path, 0) == 0 {
-            // The source may have changed between the read and the clone.
-            guard (try? Data(contentsOf: temporary)) == data, chmod(temporary.path, 0o600) == 0 else {
-                try? FileManager.default.removeItem(at: temporary)
-                return try writeAtomically(data, to: url)
-            }
-        } else if !FileManager.default.createFile(atPath: temporary.path, contents: data, attributes: [.posixPermissions: 0o600]) {
+        if !sources.contains(where: { clone($0, as: data, at: temporary) }),
+           !FileManager.default.createFile(atPath: temporary.path, contents: data, attributes: [.posixPermissions: 0o600]) {
             throw CocoaError(.fileWriteUnknown)
         }
         if rename(temporary.path, url.path) != 0 {
@@ -1871,6 +1908,22 @@ enum ClaudeChats {
             try? FileManager.default.removeItem(at: temporary)
             throw POSIXError(POSIXErrorCode(rawValue: code) ?? .EIO)
         }
+    }
+
+    private static func clone(_ source: URL, as data: Data, at temporary: URL) -> Bool {
+        guard fileType(source, followingLinks: true) == S_IFREG, let bytes = try? Data(contentsOf: source), !bytes.isEmpty,
+              hasPrefix(bytes, data) || hasPrefix(data, bytes), clonefile(source.path, temporary.path, 0) == 0 else { return false }
+        if fileSize(temporary) != Int64(data.count), let file = try? FileHandle(forWritingTo: temporary) {
+            try? file.truncate(atOffset: UInt64(min(bytes.count, data.count)))
+            try? file.write(contentsOf: data.dropFirst(bytes.count))
+            try? file.close()
+        }
+        // Whatever happened to the source meanwhile, only exactly `data` is good enough.
+        guard (try? Data(contentsOf: temporary)) == data, chmod(temporary.path, 0o600) == 0 else {
+            try? FileManager.default.removeItem(at: temporary)
+            return false
+        }
+        return true
     }
 
     // MARK: Sidebar groups

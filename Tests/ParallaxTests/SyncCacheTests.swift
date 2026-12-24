@@ -92,6 +92,9 @@ final class SyncCacheTests: ChatFixture {
         try FileManager.default.removeItem(at: recordURL(a))
         try FileManager.default.removeItem(at: recordURL(b))
         _ = ClaudeChats.syncAll(to: b, spaces: [a, b], backups: backups, cache: &cache)
+        // Carrying the chat into B also noted that A has everything. Each space forgets its own chats.
+        XCTAssertEqual(Array(cache.stamps.keys), [ChatSyncCache.key(a.spaceID, chatID)]); XCTAssertTrue(cache.failed.isEmpty)
+        _ = ClaudeChats.syncAll(to: a, spaces: [a, b], backups: backups, cache: &cache)
         XCTAssertTrue(cache.stamps.isEmpty); XCTAssertTrue(cache.failed.isEmpty)
     }
 }

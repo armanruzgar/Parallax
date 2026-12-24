@@ -21,13 +21,52 @@ final class PendingTests: ChatFixture {
             try append("more", to: native(a, cli: "cli\(i)"))
             try editRecord(a, id: "local_\(i)") { $0["lastActivityAt"] = 1_000 + i }
         }
-        XCTAssertEqual(try pending(b, spaces, &cache), .init(chats: 5))
-        XCTAssertEqual(ClaudeChats.syncAll(to: b, spaces: spaces, backups: backups, cache: &cache).transferred, 5)
+        try writeNativeChat(in: a, lines: [line("user", "new")], lastActivity: 2_000, chatID: "local_new", cliSessionID: "new")
+        XCTAssertEqual(try pending(b, spaces, &cache), .init(chats: 6))
+        XCTAssertEqual(ClaudeChats.syncAll(to: b, spaces: spaces, backups: backups, cache: &cache).transferred, 6)
         // B's copies are new files, but they came from A.
-        XCTAssertEqual(try pending(a, spaces, &cache, confirming: false), .init(chats: 5, confirmed: false))
-        XCTAssertEqual(try pending(a, spaces, &cache), .init())
-        XCTAssertEqual(try pending(a, spaces, &cache, confirming: false), .init(), "The answer is remembered")
+        XCTAssertEqual(try pending(a, spaces, &cache, confirming: false), .init())
         XCTAssertEqual(ClaudeChats.syncAll(to: a, spaces: spaces, backups: backups, cache: &cache).transferred, 0)
+    }
+
+    func testAChatStillInUseThereIsNotAChangeForItsOwnSpace() throws {
+        let a = space("A"), b = space("B"), spaces = [a, b]
+        try writeNativeChat(in: a, lines: [line("user", "hi")], lastActivity: 100)
+        _ = try namespace(b)
+        var cache = ChatSyncCache()
+        try settle(spaces, &cache)
+        try append("more", to: native(a))
+        let result = ClaudeChats.syncAll(to: b, spaces: spaces, backups: backups, cache: &cache, observe: { _ in
+            try! self.append("later", to: self.native(a))
+        })
+        XCTAssertEqual(result.transferred, 1)
+        XCTAssertEqual(try pending(a, spaces, &cache, confirming: false), .init())
+        XCTAssertEqual(try pending(b, spaces, &cache, confirming: false).chats, 1)
+    }
+
+    func testASpaceThatHasNotSeenTheMessagesStillGetsThem() throws {
+        let a = space("A"), b = space("B"), c = space("C"), spaces = [a, b, c]
+        try writeNativeChat(in: a, lines: [line("user", "hi")], lastActivity: 100)
+        _ = try namespace(b); _ = try namespace(c)
+        var cache = ChatSyncCache()
+        try settle(spaces, &cache)
+        try append("more", to: native(a))
+        XCTAssertEqual(ClaudeChats.syncAll(to: b, spaces: spaces, backups: backups, cache: &cache).transferred, 1)
+        XCTAssertEqual(try pending(c, spaces, &cache, confirming: false).chats, 1)
+        XCTAssertEqual(ClaudeChats.syncAll(to: c, spaces: spaces, backups: backups, cache: &cache).transferred, 1)
+        XCTAssertEqual(try pending(a, spaces, &cache, confirming: false), .init())
+        XCTAssertEqual(try pending(b, spaces, &cache, confirming: false), .init())
+    }
+
+    func testChatsOfAReplacedAccountStillComeToTheNewOne() throws {
+        let a = space("A"), b = space("B"), spaces = [a, b]
+        try writeNativeChat(in: a, lines: [line("user", "hi")], lastActivity: 100)
+        _ = try namespace(a, account: "new"); _ = try namespace(b)
+        try Data(#"{"lastKnownAccountUuid":"new"}"#.utf8).write(to: a.sessions.deletingLastPathComponent().appendingPathComponent("config.json"))
+        var cache = ChatSyncCache()
+        XCTAssertEqual(ClaudeChats.syncAll(to: b, spaces: spaces, backups: backups, cache: &cache).transferred, 1)
+        XCTAssertEqual(try pending(a, spaces, &cache, confirming: false).chats, 1)
+        XCTAssertEqual(ClaudeChats.syncAll(to: a, spaces: spaces, backups: backups, cache: &cache).transferred, 1)
     }
 
     func testLookingAtAChatElsewhereIsNotAChange() throws {

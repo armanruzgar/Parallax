@@ -37,8 +37,11 @@ final class SyncReportingTests: ChatFixture {
             return (result, cache)
         }.value
         XCTAssertTrue(result.stopped); XCTAssertEqual(result.checked, 1); XCTAssertEqual(result.transferred, 1)
-        XCTAssertEqual(cache.stamps.count, 1); XCTAssertTrue(cache.failed.isEmpty)
-        XCTAssertEqual(ClaudeChats.scan([b]).count, 1)
+        let carried = ClaudeChats.scan([b]).map(\.id)
+        XCTAssertEqual(carried.count, 1)
+        // B has that chat now, and A, where it came from, has everything too. Nothing is noted about the other two.
+        XCTAssertEqual(Set(cache.stamps.keys), Set(carried.flatMap { id in [a, b].map { ChatSyncCache.key($0.spaceID, id) } }))
+        XCTAssertTrue(cache.failed.isEmpty)
         XCTAssertFalse(try FileManager.default.subpathsOfDirectory(atPath: root.path).contains { $0.hasSuffix(".tmp") })
         var resumed = cache
         XCTAssertEqual(ClaudeChats.syncAll(to: b, spaces: [a, b], backups: backups, cache: &resumed).transferred, 2)

@@ -119,6 +119,31 @@ final class NormalClaudeTests: ChatFixture {
     }
 
     @MainActor
+    func testReopeningTheSpaceUsedLastChecksNoChats() async throws {
+        let setup = try start(), model = setup.model
+        try writeNativeChat(in: setup.work, lines: [line("user", "work")], lastActivity: 2_000)
+        _ = try namespace(setup.normal)
+        let sync = GatedSync(), real = model.syncChats
+        model.syncChats = { target, spaces, backups, cache, progress in
+            sync.gate.release()
+            _ = sync.sync(target)
+            return real(target, spaces, backups, &cache, progress)
+        }
+        var opens = 0
+        model.openInstance = { _, _, _ in opens += 1; throw LaunchError.appMissing("Synthetic") }
+        await model.openClaudeSpace(setup.work.spaceID)
+        try await until("normal Claude updated") { !model.updatingNormalClaude }
+        try append("more", to: native(setup.work))
+        try writeNativeChat(in: setup.work, lines: [line("user", "new")], lastActivity: 3_000, chatID: "local_new", cliSessionID: "new")
+        await model.updateNormalClaude()
+        await model.openClaudeSpace(setup.work.spaceID)
+        try await until("normal Claude updated again") { !model.updatingNormalClaude }
+        XCTAssertEqual(opens, 2)
+        XCTAssertFalse(sync.targets.isEmpty)
+        XCTAssertTrue(sync.targets.allSatisfy { $0 == "Normal Claude" })
+    }
+
+    @MainActor
     func testItIsRememberedAndLeavesItsFilesWhenTakenOut() async throws {
         let setup = try start(including: false), model = setup.model
         model.save()
