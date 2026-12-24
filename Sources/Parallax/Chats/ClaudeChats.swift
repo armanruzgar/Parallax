@@ -488,13 +488,13 @@ enum ClaudeChats {
 
     static func records(in namespace: URL, spaceID: UUID) -> [ChatCopy] {
         let names = Set((try? FileManager.default.contentsOfDirectory(atPath: namespace.path)) ?? [])
-        return recordFiles(in: namespace).compactMap { url in
+        return concurrently(recordFiles(in: namespace)) { url -> ChatCopy? in
             guard let data = try? Data(contentsOf: url), let copy = parseRecord(data, namespace: namespace, spaceID: spaceID),
                   url.lastPathComponent == copy.sessionID + ".json",
                   !names.contains("deleted_" + copy.sessionID.dropFirst("local_".count))
             else { return nil }
             return copy
-        }
+        }.compactMap { $0 }
     }
 
     static func parseRecord(_ data: Data, namespace: URL, spaceID: UUID) -> ChatCopy? {
@@ -570,18 +570,33 @@ enum ClaudeChats {
 
     // MARK: Transcripts
 
-    static func projectFolders(config: URL) -> [URL] {
-        let projects = config.appendingPathComponent("projects", isDirectory: true).resolvingSymlinksInPath()
-        return ((try? FileManager.default.contentsOfDirectory(at: projects, includingPropertiesForKeys: nil)) ?? [])
-            .map { $0.resolvingSymlinksInPath() }
+    /// The project folders of a space, by the message files in them. Looking for each chat in every folder takes many
+    /// seconds with a large history, so each folder is listed once.
+    typealias ProjectFolders = [String: [URL]]
+
+    static func projectFolders(_ folders: [URL]) -> ProjectFolders {
+        var result: ProjectFolders = [:]
+        for folder in folders {
+            for name in (try? FileManager.default.contentsOfDirectory(atPath: folder.path)) ?? [] where name.hasSuffix(".jsonl") {
+                result[name, default: []].append(folder)
+            }
+        }
+        return result
     }
 
-    static func projectFolders(for spaces: [SpaceFolders]) -> [UUID: [URL]] {
+    static func projectFolders(config: URL) -> ProjectFolders {
+        let projects = config.appendingPathComponent("projects", isDirectory: true).resolvingSymlinksInPath()
+        let folders = ((try? FileManager.default.contentsOfDirectory(at: projects, includingPropertiesForKeys: nil)) ?? [])
+            .map { $0.resolvingSymlinksInPath() }
+        return projectFolders(folders)
+    }
+
+    static func projectFolders(for spaces: [SpaceFolders]) -> [UUID: ProjectFolders] {
         Dictionary(spaces.map { ($0.spaceID, projectFolders(config: $0.config)) }, uniquingKeysWith: { first, _ in first })
     }
 
-    static func nativeTranscripts(cliSessionID: String, in folders: [URL]) -> [URL] {
-        Array(Set(folders.map { $0.appendingPathComponent(cliSessionID + ".jsonl") }
+    static func nativeTranscripts(cliSessionID: String, in folders: ProjectFolders) -> [URL] {
+        Array(Set((folders[cliSessionID + ".jsonl"] ?? []).map { $0.appendingPathComponent(cliSessionID + ".jsonl") }
             .filter { fileType($0, followingLinks: true) == S_IFREG })).sorted { $0.path < $1.path }
     }
 
@@ -600,14 +615,14 @@ enum ClaudeChats {
         return info.st_mode & S_IFMT
     }
 
-    static func transcriptURL(for copy: ChatCopy, in space: SpaceFolders, projectFolders: [URL]? = nil) throws -> URL? {
+    static func transcriptURL(for copy: ChatCopy, in space: SpaceFolders, projectFolders: ProjectFolders? = nil) throws -> URL? {
         try transcriptSource(for: copy, in: space, projectFolders: projectFolders) {
             try normalizedTranscript(Data(contentsOf: $0), cwds: $1)
         }?.url
     }
 
     /// Return the comparison bytes too, including a failed normalization so prepare never retries the same file.
-    private static func transcriptSource(for copy: ChatCopy, in space: SpaceFolders, projectFolders: [URL]? = nil,
+    private static func transcriptSource(for copy: ChatCopy, in space: SpaceFolders, projectFolders: ProjectFolders? = nil,
                                          normalized: (URL, Set<String>) throws -> Data) throws
         -> (url: URL, data: Result<Data, Error>)? {
         let staged = stagedTranscript(for: copy)
@@ -715,7 +730,7 @@ enum ClaudeChats {
         var parts: [String]
     }
 
-    private static func copyStamps(_ chat: Chat, spaces: [SpaceFolders], projectFolders: [UUID: [URL]]) -> [CopyStamp]? {
+    private static func copyStamps(_ chat: Chat, spaces: [SpaceFolders], projectFolders: [UUID: ProjectFolders]) -> [CopyStamp]? {
         let encoder = JSONEncoder()
         encoder.outputFormatting = .sortedKeys
         var result: [CopyStamp] = []
@@ -740,7 +755,7 @@ enum ClaudeChats {
     }
 
     static func syncStamp(_ chat: Chat, target: SpaceFolders, targetNamespace: URL, spaces: [SpaceFolders],
-                          projectFolders: [UUID: [URL]]) -> String? {
+                          projectFolders: [UUID: ProjectFolders]) -> String? {
         guard let copies = copyStamps(chat, spaces: spaces, projectFolders: projectFolders) else { return nil }
         let own = [fileStamp(targetNamespace.appendingPathComponent("deleted_" + chat.id.dropFirst("local_".count)).path),
                    fileStamp(targetNamespace.appendingPathComponent(chat.id + ".json").path)]
@@ -752,7 +767,7 @@ enum ClaudeChats {
     /// Otherwise a space's own messages would look new to it as soon as they were carried somewhere.
     private static func keepOtherStamps(_ chat: Chat, before: [CopyStamp], target: SpaceFolders, targetNamespace: URL,
                                         others: [(space: SpaceFolders, namespace: URL)], spaces: [SpaceFolders],
-                                        projectFolders: [UUID: [URL]], cache: inout ChatSyncCache) {
+                                        projectFolders: [UUID: ProjectFolders], cache: inout ChatSyncCache) {
         guard let data = try? Data(contentsOf: targetNamespace.appendingPathComponent(chat.id + ".json")),
               let copy = parseRecord(data, namespace: targetNamespace, spaceID: target.spaceID),
               let after = copyStamps(Chat(id: chat.id, copies: chat.copies.filter { !$0.isSameCopy(as: copy) } + [copy]),
@@ -785,7 +800,7 @@ enum ClaudeChats {
     }
 
     private static func unsettled(_ chats: [Chat], target: SpaceFolders, targetNamespace: URL, spaces: [SpaceFolders],
-                                  folders: [UUID: [URL]], cache: ChatSyncCache, ignoringFailures: Bool,
+                                  folders: [UUID: ProjectFolders], cache: ChatSyncCache, ignoringFailures: Bool,
                                   parallelism: Int = syncWorkers) -> [(chat: Chat, stamp: String?)] {
         let chats = chats.filter { !$0.copies.contains(where: \.routine) }
         let stamps = concurrently(chats, parallelism: parallelism) {
@@ -848,7 +863,7 @@ enum ClaudeChats {
         var result = SyncResult()
         for space in spaces where space.spaceID != target.spaceID {
             let unsupported = namespaces(in: space).reduce(0) { count, namespace in
-                count + recordFiles(in: namespace).filter { file in
+                count + concurrently(recordFiles(in: namespace)) { file in
                     let tombstone = namespace.appendingPathComponent("deleted_" + file.deletingPathExtension().lastPathComponent.dropFirst("local_".count))
                     if FileManager.default.fileExists(atPath: tombstone.path) { return false }
                     guard let data = try? Data(contentsOf: file),
@@ -858,7 +873,7 @@ enum ClaudeChats {
                     if object["cliSessionId"] == nil || object["cliSessionId"] is NSNull || object["cliSessionId"] as? String == "" { return false }
                     guard let copy = parseRecord(data, namespace: namespace, spaceID: space.spaceID) else { return true }
                     return file.lastPathComponent != copy.sessionID + ".json"
-                }.count
+                }.filter { $0 }.count
             }
             if unsupported > 0 {
                 result.issues.append("\(space.name): \(countText(unsupported, "Claude Code chat record")) could not be read or use an unsupported format. Those chats remain in the original account.")
@@ -1008,7 +1023,7 @@ enum ClaudeChats {
                         let copies = copyStamps(chat, spaces: spaces, projectFolders: folders)
                         try apply(transfer, backups: backups)
                         result.transferred += 1
-                        // Apply can create a target project folder; the source listings remain reusable.
+                        // Apply can create target files; the source listings remain reusable.
                         folders[target.spaceID] = projectFolders(config: target.config)
                         if let copies {
                             keepOtherStamps(chat, before: copies, target: target, targetNamespace: targetNamespace, others: others,
@@ -1140,15 +1155,15 @@ enum ClaudeChats {
         var archives: [String: Double] = [:]
         for space in spaces where space.spaceID != target {
             for namespace in namespaces(in: space) {
-                for file in recordFiles(in: namespace) {
+                let found = concurrently(recordFiles(in: namespace)) { file -> (id: String, at: Double)? in
                     guard let data = try? Data(contentsOf: file),
                           let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any], isArchived(object),
                           let id = object["sessionId"] as? String, file.lastPathComponent == id + ".json",
-                          let modified = (try? file.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate else { continue }
-                    let at = (object["archivedInTerminalAtMs"] as? NSNumber)?.doubleValue
-                        ?? (object["archiveSetAtMs"] as? NSNumber)?.doubleValue ?? modified.timeIntervalSince1970 * 1000
-                    archives[id] = max(archives[id] ?? 0, at)
+                          let modified = (try? file.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate else { return nil }
+                    return (id, (object["archivedInTerminalAtMs"] as? NSNumber)?.doubleValue
+                        ?? (object["archiveSetAtMs"] as? NSNumber)?.doubleValue ?? modified.timeIntervalSince1970 * 1000)
                 }
+                for (id, at) in found.compactMap({ $0 }) { archives[id] = max(archives[id] ?? 0, at) }
             }
         }
         return chats.compactMap { chat in
@@ -1196,7 +1211,7 @@ enum ClaudeChats {
     /// Works out what carrying `chat` into `target` would write, without changing anything. For Continue Here it also lists
     /// the versions of a chat that was continued separately. `keeping` is a copy of the version the user chose.
     static func prepare(chat: Chat, target: SpaceFolders, spaces: [SpaceFolders], targetNamespace: URL? = nil,
-                        projectFolders: [UUID: [URL]] = [:], for purpose: ChatTransfer.Purpose = .carryOver, keeping: ChatCopy? = nil,
+                        projectFolders: [UUID: ProjectFolders] = [:], for purpose: ChatTransfer.Purpose = .carryOver, keeping: ChatCopy? = nil,
                         now: Date = Date(), read: (URL) throws -> Data = { try Data(contentsOf: $0) }) throws -> ChatTransfer {
         func isDestination(_ copy: ChatCopy) -> Bool {
             copy.spaceID == target.spaceID && (targetNamespace == nil || copy.namespace == targetNamespace)
@@ -1220,7 +1235,7 @@ enum ClaudeChats {
         struct TranscriptKey: Hashable { var url: URL; var cwds: Set<String> }
         var uses: [TranscriptKey: Int] = [:]
         for copy in copies {
-            let urls = nativeTranscripts(cliSessionID: copy.cliSessionID, in: folders[copy.spaceID] ?? []) + [stagedTranscript(for: copy)].compactMap { $0 }
+            let urls = nativeTranscripts(cliSessionID: copy.cliSessionID, in: folders[copy.spaceID] ?? [:]) + [stagedTranscript(for: copy)].compactMap { $0 }
             for url in Set(urls) { uses[TranscriptKey(url: url, cwds: copy.transcriptCwds), default: 0] += 1 }
         }
         // Only retain shared files until their last use within this chat, never across chats.
@@ -1247,7 +1262,7 @@ enum ClaudeChats {
             let (copy, session) = (item.copy, other.copy.cliSessionID)
             /// A session's messages in one space, read like the two copies being compared.
             func messages(of session: String, in space: UUID) -> [Data] {
-                nativeTranscripts(cliSessionID: session, in: folders[space] ?? []).compactMap {
+                nativeTranscripts(cliSessionID: session, in: folders[space] ?? [:]).compactMap {
                     try? normalizedTranscript(read($0), cwds: copy.transcriptCwds.union(other.copy.transcriptCwds))
                 }
             }
@@ -1349,10 +1364,10 @@ enum ClaudeChats {
             // No space may have the record of a deleted chat any more, but any of them can still have its files.
             let holders = purpose == .restore ? spaces.map(\.spaceID).filter { $0 != target.spaceID } : sameSession.filter { !isDestination($0) }.map(\.spaceID)
             let origins = holders.compactMap { id in
-                spaces.first { $0.spaceID == id }.map { (config: $0.config, folders: folders[id] ?? []) }
+                spaces.first { $0.spaceID == id }.map { (config: $0.config, folders: folders[id] ?? [:]) }
             }
             transfer.files = sessionFiles(current: source.cliSessionID, earlier: earlier, from: origins, to: target,
-                                          folders: folders[target.spaceID] ?? [], transcript: transcript)
+                                          folders: folders[target.spaceID] ?? [:], transcript: transcript)
         }
         guard let existing else {
             try checkRemoved(in: namespace)
@@ -1428,8 +1443,8 @@ enum ClaudeChats {
 
     /// The files of a chat's sessions that the destination lacks or has only the beginning of: the messages from before the
     /// chat was cleared or rewound, and every session's subagents, saved tool outputs and checkpoints.
-    private static func sessionFiles(current: String, earlier: [String], from origins: [(config: URL, folders: [URL])],
-                                     to space: SpaceFolders, folders: [URL], transcript: URL) -> [ChatFile] {
+    private static func sessionFiles(current: String, earlier: [String], from origins: [(config: URL, folders: ProjectFolders)],
+                                     to space: SpaceFolders, folders: ProjectFolders, transcript: URL) -> [ChatFile] {
         var found: [URL: URL] = [:]
         func add(_ file: URL, _ target: URL) {
             if continues(file, found[target] ?? target) { found[target] = file }

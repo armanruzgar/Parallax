@@ -80,6 +80,33 @@ final class SyncCacheTests: ChatFixture {
         XCTAssertEqual(ClaudeChats.syncAll(to: b, spaces: [a, b], backups: backups, cache: &cache).transferred, 1)
     }
 
+    func testProjectFoldersFindOnlyExistingRegularTranscripts() throws {
+        let a = space("A"), empty = space("empty")
+        let manager = FileManager.default
+        let projects = a.config.appendingPathComponent("projects")
+        let first = projects.appendingPathComponent("first")
+        let second = projects.appendingPathComponent("second")
+        try manager.createDirectory(at: first, withIntermediateDirectories: true)
+        try manager.createDirectory(at: second, withIntermediateDirectories: true)
+        let firstFile = first.appendingPathComponent("session.jsonl")
+        let secondFile = second.appendingPathComponent("session.jsonl")
+        let removed = first.appendingPathComponent("removed.jsonl")
+        try Data().write(to: firstFile)
+        try Data().write(to: secondFile)
+        try Data().write(to: removed)
+        try manager.createDirectory(at: first.appendingPathComponent("directory.jsonl"), withIntermediateDirectories: false)
+        try manager.createSymbolicLink(at: projects.appendingPathComponent("linked"), withDestinationURL: first)
+
+        let folders = ClaudeChats.projectFolders(config: a.config)
+        try manager.removeItem(at: removed)
+        XCTAssertEqual(ClaudeChats.nativeTranscripts(cliSessionID: "session", in: folders),
+                       [firstFile, secondFile].map { $0.resolvingSymlinksInPath() }.sorted { $0.path < $1.path })
+        XCTAssertTrue(ClaudeChats.nativeTranscripts(cliSessionID: "directory", in: folders).isEmpty)
+        XCTAssertTrue(ClaudeChats.nativeTranscripts(cliSessionID: "removed", in: folders).isEmpty)
+        XCTAssertTrue(ClaudeChats.nativeTranscripts(cliSessionID: "missing", in: folders).isEmpty)
+        XCTAssertTrue(ClaudeChats.nativeTranscripts(cliSessionID: "session", in: ClaudeChats.projectFolders(config: empty.config)).isEmpty)
+    }
+
     func testDuplicateSpaceIdsDoNotTrapAndCachePrunesRemovedChatsAndSpaces() throws {
         let a = space("A"), b = space("B")
         XCTAssertEqual(ClaudeChats.projectFolders(for: [a, a, b]).count, 2)

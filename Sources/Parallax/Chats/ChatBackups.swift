@@ -48,8 +48,9 @@ extension ClaudeChats {
         let saved = backup.copy
         var folders = projectFolders(for: spaces)
         // The messages stayed in the space if they weren't replaced, or if an older version of Parallax deleted the chat.
-        let elsewhere = backup.spaceID.flatMap { folders[$0] } ?? folders.values.flatMap { $0 }
-        folders[saved.spaceID] = nativeTranscripts(cliSessionID: saved.cliSessionID, in: [backup.folder]).isEmpty ? elsewhere : [backup.folder]
+        let elsewhere = backup.spaceID.flatMap { folders[$0] } ?? folders.values.reduce(into: ProjectFolders()) { $0.merge($1, uniquingKeysWith: +) }
+        let backupFolders = projectFolders([backup.folder])
+        folders[saved.spaceID] = nativeTranscripts(cliSessionID: saved.cliSessionID, in: backupFolders).isEmpty ? elsewhere : backupFolders
         let source = SpaceFolders(spaceID: saved.spaceID, name: "the backup", root: backup.folder, config: backup.folder)
         let copies = scan(spaces).first { $0.id == saved.sessionID }?.copies ?? []
         var transfer = try prepare(chat: Chat(id: saved.sessionID, copies: copies + [saved]), target: target, spaces: spaces + [source],
