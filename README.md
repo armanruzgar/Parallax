@@ -134,6 +134,7 @@ The **Storage** page shows how much each space uses (VM image, chats, build cach
 - **"Claude is still open in …"** Claude asked you to confirm quitting, or is waiting for its running Code sessions to finish. Answer it in Claude, then open the space again.
 - **"This chat was continued separately in another account."** Use **Continue Here** on the Chats page to choose the version to go on with. If it replaces the space's own version, that one stays under **Backups** there for 14 days.
 - **"This chat is archived in that account."** Continuing or restoring a chat doesn't unarchive it. Unarchive it in Claude in that space, then try again.
+- **"Claude can't use thinking from another organization."** Claude shows this when you continue a chat in another account, and it's expected. Anthropic ties the earlier thinking of its newer models to [the account that produced it](https://platform.claude.com/docs/en/build-with-claude/preserved-thinking#account-bound-thinking). Claude still sees every message and tool result, but the first reply takes longer and uses more tokens because it rereads the chat. Parallax leaves that thinking in the chat, so it works again when you continue the chat in the first account.
 - **"Open Claude Code once in …"** That space hasn't been signed in to, or its Code tab hasn't been opened yet.
 - **"… needs an absolute folder path."** Fix the space's folder settings in **Edit Space**.
 - **"state.json was changed by another copy of Parallax."** Quit the other copy and reopen Parallax.
